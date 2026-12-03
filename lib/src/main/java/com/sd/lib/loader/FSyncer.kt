@@ -24,7 +24,8 @@ interface FSyncer<T> {
    * 同步任务一旦发起，即使所有调用方都取消也会继续执行。
    * 调用方已取消时直接抛出其取消异常，不会触发同步或取消运行中的任务；
    * 等待期间被取消时同样抛出其取消异常，不影响其他等待中的调用方；
-   * 等待期间同步任务被[cancel]取消时，在当前同步任务结束后抛出[ManualCancellationException]，同步回调内收到的也是同一类型。
+   * 等待期间同步任务被[cancel]取消时，若尚未开始执行（含仍在等待上一次任务结束）则立即抛出[ManualCancellationException]，
+   * 若已开始执行则在当前同步任务结束后抛出[ManualCancellationException]，同步回调内收到的也是同一类型。
    * 在[NonCancellable]中调用时只是不会被调用方取消，仍会被[cancel]取消。
    * 多个[FSyncer]嵌套使用时，[ManualCancellationException]也可能来自外层或内层的[FSyncer]，不代表当前实例被取消。
    *
