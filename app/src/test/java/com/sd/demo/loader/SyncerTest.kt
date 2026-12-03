@@ -1,6 +1,7 @@
 package com.sd.demo.loader
 
 import com.sd.lib.loader.FLoader
+import com.sd.lib.loader.FMutex
 import com.sd.lib.loader.FSyncer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -11,6 +12,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainCoroutineDispatcher
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -705,6 +707,40 @@ class SyncerTest {
   }
 
   @Test
+  fun `test sync immediately after cancelling last waiter without join reuses running task unless restart is true`() {
+    runSyncTest {
+      var param = "old"
+      var invokeCount = 0
+      val syncer = FSyncer {
+        val id = ++invokeCount
+        val captured = param
+        delay(500.milliseconds)
+        "$captured-$id"
+      }
+
+      // 取消最后一个等待方但尚未等待其退出 sync 时，普通 sync() 仍复用当前任务，传 restart = true 则立即重新执行
+      val caller1 = launch { syncer.sync() }
+      runCurrent()
+      assertEquals(1, invokeCount)
+
+      param = "new"
+      caller1.cancel()
+      assertEquals("old-1", syncer.sync().getOrThrow())
+      assertEquals(1, invokeCount)
+
+      param = "v1"
+      val caller2 = launch { syncer.sync() }
+      runCurrent()
+      assertEquals(2, invokeCount)
+
+      param = "v2"
+      caller2.cancel()
+      assertEquals("v2-3", syncer.sync(restart = true).getOrThrow())
+      assertEquals(3, invokeCount)
+    }
+  }
+
+  @Test
   fun `test partial caller cancellation including initiator keeps task shared`() {
     runSyncTest {
       var invokeCount = 0
@@ -858,7 +894,7 @@ class SyncerTest {
     }
   }
 
-  @Test
+  @Test(timeout = 10_000)
   fun `test sync inside NonCancellable ignores caller cancellation and awaits completion`() {
     runSyncTest {
       var attempt = 0
@@ -894,6 +930,30 @@ class SyncerTest {
       advanceUntilIdle()
       waitingCaller.join()
       assertEquals(2, resultWhileCancelled)
+
+      // 外层调用方已取消时，NonCancellable 内的 sync 仍会被主动 cancel() 取消并抛出 ManualCancellationException
+      var shouldHang = true
+      val cancelSyncer = FSyncer {
+        if (shouldHang) awaitCancellation()
+        3
+      }
+      var cancelledInNonCancellable: Throwable? = null
+      val manualCancelCaller = launch {
+        currentCoroutineContext().cancel(CustomCancellationException(3))
+        cancelledInNonCancellable = withContext(NonCancellable) {
+          runCatching { cancelSyncer.sync() }.exceptionOrNull()
+        }
+      }
+      runCurrent()
+      assertFalse(manualCancelCaller.isCompleted)
+
+      cancelSyncer.cancel()
+      advanceUntilIdle()
+      manualCancelCaller.join()
+      assertTrue(cancelledInNonCancellable is FSyncer.ManualCancellationException)
+
+      shouldHang = false
+      assertEquals(3, cancelSyncer.sync().getOrThrow())
     }
   }
 
@@ -1006,6 +1066,103 @@ class SyncerTest {
         "recovered"
       }
       assertEquals("recovered", recoverSyncer.sync().getOrThrow())
+    }
+  }
+
+  @Test
+  fun `test nested sync across dispatcher NonCancellable FLoader and FMutex fails with Nested invoke`() {
+    runSyncTest {
+      val otherLoader = FLoader()
+      val otherMutex = FMutex()
+      var mode = 0
+      lateinit var syncer: FSyncer<String>
+      syncer = FSyncer {
+        when (++mode) {
+          1 -> withContext(Dispatchers.Default) {
+            syncer.sync().getOrThrow()
+          }
+          2 -> withContext(NonCancellable) {
+            syncer.sync(restart = true).getOrThrow()
+          }
+          3 -> otherLoader.load {
+            syncer.sync().getOrThrow()
+          }.getOrThrow()
+          4 -> otherMutex.withLock {
+            syncer.sync(restart = true).getOrThrow()
+          }
+          else -> "ok-$mode"
+        }
+      }
+
+      repeat(4) { index ->
+        val err = syncer.sync().exceptionOrNull()
+        assertTrue(err is IllegalStateException)
+        assertFalse(err is CancellationException)
+        assertEquals("Nested invoke", err?.message)
+        assertEquals(index + 1, mode)
+      }
+
+      assertEquals("ok-5", syncer.sync().getOrThrow())
+      assertEquals(1, otherLoader.tryLoad { 1 }.getOrThrow())
+      assertEquals(2, otherMutex.withLock { 2 })
+    }
+  }
+
+  @Test(timeout = 10_000)
+  fun `test nested sync via other FSyncer or new root scope bypasses nested check`() {
+    runSyncTest {
+      // 经由其他 FSyncer 间接调用同一实例时不继承上下文，嵌套检测失效，最内层超时解开等待链
+      var recursiveViaSyncer = true
+      lateinit var syncerA: FSyncer<String>
+      val syncerB = FSyncer {
+        if (recursiveViaSyncer) {
+          withTimeout(100.milliseconds) {
+            syncerA.sync().getOrThrow()
+          }
+        } else {
+          "b-ok"
+        }
+      }
+      syncerA = FSyncer {
+        if (recursiveViaSyncer) {
+          syncerB.sync().getOrThrow()
+        } else {
+          "a-ok"
+        }
+      }
+
+      val viaSyncerCause = runCatching { syncerA.sync() }.exceptionOrNull()
+      assertTrue(viaSyncerCause is TimeoutCancellationException)
+
+      recursiveViaSyncer = false
+      assertEquals("a-ok", syncerA.sync().getOrThrow())
+      assertEquals("b-ok", syncerB.sync().getOrThrow())
+
+      // 通过新的根协程作用域调用同一实例时同样不继承上下文，最内层超时解开等待链
+      val rootScope = CoroutineScope(StandardTestDispatcher(testScheduler))
+      try {
+        var recursiveViaRoot = true
+        lateinit var rootSyncer: FSyncer<String>
+        rootSyncer = FSyncer {
+          if (recursiveViaRoot) {
+            rootScope.async {
+              withTimeout(100.milliseconds) {
+                rootSyncer.sync().getOrThrow()
+              }
+            }.await()
+          } else {
+            "root-ok"
+          }
+        }
+
+        val viaRootCause = runCatching { rootSyncer.sync() }.exceptionOrNull()
+        assertTrue(viaRootCause is TimeoutCancellationException)
+
+        recursiveViaRoot = false
+        assertEquals("root-ok", rootSyncer.sync().getOrThrow())
+      } finally {
+        rootScope.cancel()
+      }
     }
   }
 
@@ -1129,7 +1286,7 @@ class SyncerTest {
     }
   }
 
-  @Test
+  @Test(timeout = 10_000)
   fun `test unconfined caller reentrant sync in cancellation finally starts next round`() {
     runTest {
       Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
@@ -1528,7 +1685,7 @@ class SyncerTest {
     }
   }
 
-  @Test
+  @Test(timeout = 10_000)
   fun `test swallowed or replaced cancellation in block after manual cancel still throws ManualCancellationException`() {
     runSyncTest {
       var receivedInSwallow: Throwable? = null
@@ -1614,12 +1771,14 @@ class SyncerTest {
   @Test
   fun `test nested FSyncer propagates ManualCancellationException in both directions`() {
     runSyncTest {
-      // 外层被 cancel 时，内层 sync 的等待被取消，内层回调收到外层的 ManualCancellationException
+      // 外层被 cancel 时，外层回调中挂起的 innerSyncer1.sync() 收到外层的 ManualCancellationException，内层回调仍独立运行至结束
       val innerStarted = CompletableDeferred<Unit>()
       val innerGate = CompletableDeferred<Unit>()
+      var innerFinished = false
       val innerSyncer1 = FSyncer {
         innerStarted.complete(Unit)
         innerGate.await()
+        innerFinished = true
         "inner"
       }
       var caughtInOuterBlock: Throwable? = null
@@ -1640,8 +1799,11 @@ class SyncerTest {
       runCurrent()
       assertTrue(outerCaller1.await().exceptionOrNull() is FSyncer.ManualCancellationException)
       assertTrue(caughtInOuterBlock is FSyncer.ManualCancellationException)
+      assertFalse(innerFinished)
+
       innerGate.complete(Unit)
       advanceUntilIdle()
+      assertTrue(innerFinished)
 
       // 内层被 cancel 时，ManualCancellationException 经外层原样向外抛出
       val innerSyncer2 = FSyncer<String> {
@@ -2172,7 +2334,7 @@ class SyncerTest {
       assertEquals("ok-3", c2.await().getOrThrow())
       assertEquals("ok-3", c3.await().getOrThrow())
 
-      // 重启后的新任务自身失败或抛出取消异常时，新旧等待方统一收到新任务的异常
+      // 重启后的新任务自身失败时，新旧等待方统一收到新任务的异常
       val restartErr = BusinessException(99)
       var failOnSecond = 0
       val failRestartSyncer = FSyncer<String> {
@@ -2192,6 +2354,27 @@ class SyncerTest {
 
       assertSame(restartErr, f1.await().exceptionOrNull())
       assertSame(restartErr, f2.await().exceptionOrNull())
+
+      // 重启后的新任务抛出取消异常时，新旧等待方统一原样收到同一个取消异常实例
+      val restartCancelCause = CustomCancellationException(100)
+      var cancelOnSecond = 0
+      val cancelRestartSyncer = FSyncer<String> {
+        if (++cancelOnSecond == 1) {
+          awaitCancellation()
+        } else {
+          delay(50.milliseconds)
+          throw restartCancelCause
+        }
+      }
+
+      val rc1 = async { runCatching { cancelRestartSyncer.sync() } }
+      runCurrent()
+
+      val rc2 = async { runCatching { cancelRestartSyncer.sync(restart = true) } }
+      advanceUntilIdle()
+
+      assertSame(restartCancelCause, rc1.await().exceptionOrNull())
+      assertSame(restartCancelCause, rc2.await().exceptionOrNull())
     }
   }
 
@@ -2287,6 +2470,91 @@ class SyncerTest {
         "ok"
       }
       assertEquals("ok", nestedSyncer.sync().getOrThrow())
+    }
+  }
+
+  @Test(timeout = 10_000)
+  fun `test rejected sync calls preserve waiter count and task registration`() {
+    runSyncTest {
+      // 已取消调用方的 sync(false/true) 被拒后不残留等待计数，合法等待方退出后普通 sync() 仍能取消孤儿任务并重跑
+      val preCancelEvents = mutableListOf<String>()
+      var preCancelAttempt = 0
+      val preCancelSyncer = FSyncer {
+        val id = ++preCancelAttempt
+        preCancelEvents.add("start-$id")
+        if (id == 1) {
+          try {
+            awaitCancellation()
+          } finally {
+            preCancelEvents.add("cancelled-1")
+          }
+        } else {
+          "ok-$id"
+        }
+      }
+
+      val validWaiter1 = launch { preCancelSyncer.sync() }
+      runCurrent()
+      assertEquals(listOf("start-1"), preCancelEvents)
+
+      val causeFalse = CustomCancellationException(1)
+      val causeTrue = CustomCancellationException(2)
+      var thrownFalse: Throwable? = null
+      var thrownTrue: Throwable? = null
+
+      val rejectedFalse = launch {
+        currentCoroutineContext().cancel(causeFalse)
+        thrownFalse = runCatching { preCancelSyncer.sync(restart = false) }.exceptionOrNull()
+      }
+
+      val rejectedTrue = launch {
+        currentCoroutineContext().cancel(causeTrue)
+        thrownTrue = runCatching { preCancelSyncer.sync(restart = true) }.exceptionOrNull()
+      }
+
+      rejectedFalse.join()
+      rejectedTrue.join()
+      assertSame(causeFalse, thrownFalse)
+      assertSame(causeTrue, thrownTrue)
+      assertEquals(listOf("start-1"), preCancelEvents)
+
+      validWaiter1.cancelAndJoin()
+      assertEquals("ok-2", preCancelSyncer.sync().getOrThrow())
+      assertEquals(listOf("start-1", "cancelled-1", "start-2"), preCancelEvents)
+
+      // 回调内嵌套调用 sync(false/true) 被拦截后外层继续挂起，合法等待方退出后普通 sync() 仍能取消外层并重跑
+      val nestedEvents = mutableListOf<String>()
+      var nestedFalseErr: Throwable? = null
+      var nestedTrueErr: Throwable? = null
+      var nestedAttempt = 0
+      lateinit var nestedSyncer: FSyncer<String>
+      nestedSyncer = FSyncer {
+        val id = ++nestedAttempt
+        nestedEvents.add("start-$id")
+        if (id == 1) {
+          nestedFalseErr = runCatching { nestedSyncer.sync(restart = false) }.exceptionOrNull()
+          nestedTrueErr = runCatching { nestedSyncer.sync(restart = true) }.exceptionOrNull()
+          try {
+            awaitCancellation()
+          } finally {
+            nestedEvents.add("cancelled-1")
+          }
+        } else {
+          "ok-$id"
+        }
+      }
+
+      val validWaiter2 = launch { nestedSyncer.sync() }
+      runCurrent()
+      assertTrue(nestedFalseErr is IllegalStateException)
+      assertEquals("Nested invoke", nestedFalseErr?.message)
+      assertTrue(nestedTrueErr is IllegalStateException)
+      assertEquals("Nested invoke", nestedTrueErr?.message)
+      assertEquals(listOf("start-1"), nestedEvents)
+
+      validWaiter2.cancelAndJoin()
+      assertEquals("ok-2", nestedSyncer.sync().getOrThrow())
+      assertEquals(listOf("start-1", "cancelled-1", "start-2"), nestedEvents)
     }
   }
 
