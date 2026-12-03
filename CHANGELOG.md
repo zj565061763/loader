@@ -6,6 +6,10 @@
 
 - **新增 `FSyncer`**：协调多个协程共享同一次主线程同步结果。同步任务一旦发起，即使调用方全部取消也会继续执行；无等待方时触发 `sync` 或传入 `restart = true` 会取消尚未结束的任务并等待结束后重新执行，且 `restart = true` 不会取消已在等待的调用方；可通过 `cancel()` 主动取消已发起的任务，等待中的 `sync` 抛出 `FSyncer.ManualCancellationException`（任务已开始执行时等其结束后抛出），之后发起的 `sync` 不受影响。
 
+### 🐛 Bug Fixes
+
+- **修复 Maven POM 的源码检出地址**，使 Maven SCM 工具可通过 HTTPS 从 GitHub 检出源码。
+
 ## 2.1.0
 
 ### ⚠️ Breaking Changes
