@@ -146,7 +146,7 @@
 - `_task` 在 `_lock` 内维护当前可复用的 `SyncTask`（封装当前执行协程 `job`、共享 `CompletableDeferred<Result<T>>`、等待计数 `waiters` 和取消原因 `cancelCause`）；锁内只创建 `LAZY` 协程并更新状态，`cancel`、`start` 和 `complete` 均在锁外执行
 - 已有等待方（`current.waiters > 0`）时，`restart = false` 直接递增 `waiters` 复用同一个 `CompletableDeferred`；`restart = true` 递增 `waiters` 复用同一个 `SyncTask`（已在等待的调用方不取消，继续等待新结果），同时新建 `LAZY` 协程替换 `current.job`，并在锁外取消旧 `Job` 再启动新协程
 - 无等待方（`current == null || current.waiters == 0`）时新建 `SyncTask` 替换 `_task`，并在锁外取消尚未结束的旧 `Job` 再启动新协程
-- `cancel` 不做嵌套检查，锁内取出并清空 `_task`、记录 `cancelCause = FSyncer.ManualCancellationException()`，锁外取消当前 `current.job`，使之后的 `sync` 不复用已取消任务，等待中的 `sync` 在任务尚未开始执行时立即收到 `ManualCancellationException`，已开始执行时在任务结束后收到 `ManualCancellationException`
+- `cancel` 不做嵌套检查，锁内取出并清空 `_task`、记录 `cancelCause = FSyncer.ManualCancellationException()`，锁外只取消 `current.job`，使之后的 `sync` 不复用已取消任务；`deferred` 统一由执行协程退出时完成，尚未进入 `block` 时无需等待上一次任务结束但仍需主线程调度该协程退出，已进入 `block` 时在当前任务结束后交付 `ManualCancellationException`
 - `doSync` 用 `_mutex.withLock` 串行保护 `block`（含 `NonCancellable` 清理和子协程等待），锁内执行 `block` 前先校验 `task.job === job` 拦截被 `restart = true` 顶替的旧协程，再检查 `task.cancelCause`（避免锁外 `job.cancel` 尚未执行时提前返回导致等待方挂起），最后校验 `_task === task` 和 `ensureActive()` 拦截被顶替的孤儿任务
 - `completeTask` 在锁内校验 `task.job === job`（被 `restart = true` 顶替的旧协程既不清空 `_task` 也不完成 `deferred`），若 `_task === task` 则清空 `_task`，同时优先采用已记录的 `task.cancelCause`（避免 `cancel()` 先登记取消后仍交付旧结果），并在锁外完成该任务自身的 `deferred`，确保被 `cancel()` 解绑的任务仍能唤醒其等待方
 - 普通异常和 `Error` 包装为 `Result.failure`，`block` 抛出的 `CancellationException` 在调用方未取消时原样重抛，调用方自身已取消时优先抛出调用方的取消原因
@@ -252,6 +252,7 @@
 | `mutate`、`mutateOrThrow` 把清空登记的结束回调挪到 `ensureActive` 或判忙登记之后 | 只省下被拒调用的一次同步；进入时先注册，之后改动登记逻辑也不会漏掉清空 |
 | `mutate` 被顶替的分支改成 if/else 或在 `ensureActive` 后加 `error`，让 `doMutate` 在结构上不可达 | `cancel` 后紧跟的 `ensureActive` 必定抛出，注释已说明直接退出 |
 | `FMutex.withLock` 拿锁前检查 `ensureActive`，避免已取消的调用方先拿到锁 | 只能缩小窗口，检查后仍可能被取消再拿到锁 |
+| `FSyncer` 记录回调是否已开始，对尚未开始的任务在 `cancel` 锁外直接完成 `deferred` | 保持 `deferred` 单一完成路径，避免增加重启状态同步以及在 `cancel` 调用线程内联恢复 `Unconfined` 等待方 |
 
 ## 编码与发布约定
 

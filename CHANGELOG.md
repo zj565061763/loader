@@ -8,6 +8,10 @@
 
 ## 2.1.0
 
+### ⚠️ Breaking Changes
+
+- **`FLoader` 新增抽象方法 `cancel()`**。自定义实现和测试替身需要实现该方法并重新编译。对按旧版接口编译的实现调用 `cancel()` 会抛出 `AbstractMethodError`。
+
 ### ✨ Improvements
 
 - **新增 `FLoader.cancel()`**：取消调用时已发起的加载，不等待取消完成，之后发起的加载不受影响。在加载回调内调用不会抛出 `IllegalStateException`，但会一并取消已在等待的新 `load`。
