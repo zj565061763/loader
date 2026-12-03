@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### ✨ Improvements
+
+- **新增 `FSyncer`**：协调多个协程共享同一次主线程同步结果；同步任务一旦发起，即使调用方全部取消也会继续执行，并可通过 `cancelJobWhenFirstSync` 控制后续首个调用是否取消尚未结束的上一次任务重新执行。
+
 ## 2.1.0
 
 ### ✨ Improvements

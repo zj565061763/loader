@@ -37,8 +37,9 @@
 - `FLoader.kt`：公开的 `FLoader` 接口、工厂函数 `FLoader()` 和 `safeRunCatching`，具体实现是私有的 `LoaderImpl`
 - `FMutator.kt`：内部并发协调器，负责串行执行、取消旧任务以及忙状态判断，不属于公开 API
 - `FMutex.kt`：公开的互斥封装，在普通 `Mutex` 基础上增加同一实例的嵌套调用检测
+- `FSyncer.kt`：公开的 `FSyncer` 接口和工厂函数 `FSyncer()`，具体实现是私有的 `SyncerImpl`
 
-公开面应保持精简。修改 `FLoader`、`FLoader()`、`FLoader.ManualCancellationException`、`FLoader.ReplacedCancellationException`、`FLoader.BusyCancellationException`、`safeRunCatching` 或 `FMutex` 时，应按公开 API 兼容性审视改动。
+公开面应保持精简。修改 `FLoader`、`FLoader()`、`FLoader.ManualCancellationException`、`FLoader.ReplacedCancellationException`、`FLoader.BusyCancellationException`、`safeRunCatching`、`FMutex`、`FSyncer` 或 `FSyncer()` 时，应按公开 API 兼容性审视改动。
 
 ## 并发语义与不可破坏的约束
 
@@ -138,6 +139,16 @@
 - `FLoader.load`、`tryLoad` 和 `cancelAndJoin` 都必须在进入任务簿记或锁等待前执行嵌套检查
 - `mutate` 若先登记再做嵌套检查，被拦截的嵌套 `load` 会顶掉外层的 `_job`，之后的 `load` 取消不到外层，会一直等待
 
+### `FSyncer`
+
+- `sync` 在入口先执行 `_mutex.checkNested()` 和 `ensureActive()`，避免嵌套调用死锁，也避免已取消的调用方启动任务或取消运行中的任务
+- `block` 在独立的 `CoroutineScope(SupervisorJob())` 中通过 `Dispatchers.Main.immediate`（不支持 `.immediate` 时回退 `Dispatchers.Main`）执行；任务一旦发起，所有等待方都取消也不会取消该任务
+- `_task` 在 `_lock` 内维护当前未完成的 `SyncTask`（封装任务 `Job`、共享 `CompletableDeferred<Result<T>>` 和等待计数 `waiters`）；锁内只创建 `LAZY` 任务并更新 `_task`，`cancel`、`start` 和 `complete` 均在锁外执行
+- 已有等待方（`current.waiters > 0`）时，新调用直接递增 `waiters` 复用同一个 `CompletableDeferred`
+- 无等待方（`current.waiters == 0`）但上一次任务尚未结束时：`cancelJobWhenFirstSync` 为 `true` 则新建 `SyncTask` 替换 `_task` 并在锁外取消旧 `Job`，为 `false` 则直接递增 `waiters` 复用上一次任务
+- `doSync` 用 `_mutex.withLock` 串行保护 `block`（含 `NonCancellable` 清理和子协程等待），锁内执行 `block` 前校验 `_task?.job === syncJob` 和 `ensureActive()`，防止被顶替的任务进入 `block`
+- 普通异常和 `Error` 包装为 `Result.failure`，`block` 抛出的 `CancellationException` 在调用方未取消时原样重抛，调用方自身已取消时优先抛出调用方的取消原因
+
 ## 测试约定
 
 - 库的 JVM 单元测试统一放在 `:app`，因为 `:lib` 没有配置测试依赖
@@ -220,6 +231,7 @@
 | `LoaderReferenceTest` | `load` 与 `tryLoad` 在成功、失败和取消后释放结果、异常数据、取消数据和回调闭包，被替换或被 `cancel`、`cancelAndJoin` 取消后释放回调闭包，含排队加载、新加载仍在运行和旧任务仍在清理时 |
 | `MutatorTest` | 任务登记、取消和顶替，上下文探针，`cancel` 与 `cancelAndJoin` 的取消顺序，`isBusy` 和 `isBusyFlow` 在任务各阶段的取值，`isBusyFlow` 的序列，以及加锁范围、判忙和状态同步的保护用例 |
 | `MutexTest` | 互斥、锁释放、调用方已取消时不执行 `action`、子协程生命周期、嵌套和 Flow 上下文约束 |
+| `SyncerTest` | 主线程执行与 `.immediate` 回退、多协程共享结果、异常与取消传播、子协程生命周期、调用方取消后任务继续执行、`cancelJobWhenFirstSync` 两种模式（含多波顶替与清理等待）、嵌套调用、内联重入、多线程压力和引用释放 |
 
 ## 审查约定
 
