@@ -2556,6 +2556,86 @@ class SyncerTest {
   }
 
   @Test(timeout = 10_000)
+  fun `test cancel registered after doSync returns delivers ManualCancellationException over stale result`() {
+    val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "cancel-complete-race-main") }
+    val mainDelegate = mainExecutor.asCoroutineDispatcher()
+    val mainDispatcher = object : MainCoroutineDispatcher() {
+      override val immediate: MainCoroutineDispatcher
+        get() {
+          return this
+        }
+
+      override fun dispatch(context: CoroutineContext, block: Runnable) {
+        mainDelegate.dispatch(context, block)
+      }
+    }
+    Dispatchers.setMain(mainDispatcher)
+
+    val entered1 = CompletableDeferred<Thread>()
+    val finish1 = CompletableDeferred<Unit>()
+    val entered2 = CompletableDeferred<Thread>()
+    val finish2 = CompletableDeferred<Unit>()
+    var attempt = 0
+    val syncer = FSyncer {
+      when (val id = ++attempt) {
+        1 -> {
+          entered1.complete(Thread.currentThread())
+          finish1.await()
+          "stale-success"
+        }
+        2 -> {
+          entered2.complete(Thread.currentThread())
+          finish2.await()
+          throw BusinessException(id)
+        }
+        else -> "fresh-$id"
+      }
+    }
+
+    val lock = checkNotNull(syncer.readField("_lock"))
+    val callerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    try {
+      // doSync 已正常返回成功结果，但 completeTask 入锁前 cancel() 先完成登记，等待方必须收到 ManualCancellationException
+      val w1 = callerScope.async(start = CoroutineStart.UNDISPATCHED) { runCatching { syncer.sync() } }
+
+      val w2 = callerScope.async(start = CoroutineStart.UNDISPATCHED) { runCatching { syncer.sync() } }
+
+      val mainThread1 = runBlocking { entered1.await() }
+      synchronized(lock) {
+        finish1.complete(Unit)
+        assertTrue(awaitBlocked(mainThread1) { w1.isCompleted })
+        assertFalse(w1.isCompleted)
+        syncer.cancel()
+      }
+
+      runBlocking {
+        assertTrue(w1.await().exceptionOrNull() is FSyncer.ManualCancellationException)
+        assertTrue(w2.await().exceptionOrNull() is FSyncer.ManualCancellationException)
+      }
+
+      // doSync 已捕获普通异常返回 Result.failure，completeTask 入锁前 cancel() 先完成登记，同样优先抛出 ManualCancellationException
+      val f1 = callerScope.async(start = CoroutineStart.UNDISPATCHED) { runCatching { syncer.sync() } }
+      val mainThread2 = runBlocking { entered2.await() }
+      synchronized(lock) {
+        finish2.complete(Unit)
+        assertTrue(awaitBlocked(mainThread2) { f1.isCompleted })
+        assertFalse(f1.isCompleted)
+        syncer.cancel()
+      }
+
+      runBlocking {
+        assertTrue(f1.await().exceptionOrNull() is FSyncer.ManualCancellationException)
+        assertEquals("fresh-3", syncer.sync().getOrThrow())
+      }
+    } finally {
+      finish1.complete(Unit)
+      finish2.complete(Unit)
+      callerScope.cancel()
+      mainExecutor.shutdownNow()
+    }
+  }
+
+  @Test(timeout = 10_000)
   fun `test acquireTask registers and reuses task inside lock`() {
     runSyncTest {
       Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { callerDispatcher1 ->

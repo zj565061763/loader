@@ -173,25 +173,20 @@ private class SyncerImpl<T>(
     }
   }
 
-  /** 仍是[task]的当前执行协程时，按需清空[_task]并在锁外完成[SyncTask.deferred] */
+  /** 仍是[task]的当前执行协程时，按需清空[_task]、优先采用已记录的[SyncTask.cancelCause]并在锁外完成[SyncTask.deferred] */
   private fun completeTask(
     task: SyncTask<T>,
     job: Job,
     result: Result<T>,
   ) {
-    val shouldComplete = synchronized(_lock) {
-      if (task.job !== job) {
-        false
-      } else {
-        if (_task === task) {
-          _task = null
-        }
-        true
+    val finalResult = synchronized(_lock) {
+      if (task.job !== job) return
+      if (_task === task) {
+        _task = null
       }
+      task.cancelCause?.let { Result.failure(it) } ?: result
     }
-    if (shouldComplete) {
-      task.deferred.complete(result)
-    }
+    task.deferred.complete(finalResult)
   }
 
   private class SyncTask<T> {
