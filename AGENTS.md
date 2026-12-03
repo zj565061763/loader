@@ -145,7 +145,7 @@
 - `block` 在独立的 `CoroutineScope(SupervisorJob())` 中通过 `Dispatchers.Main.immediate`（不支持 `.immediate` 时回退 `Dispatchers.Main`）执行；任务一旦发起，所有等待方都取消也不会取消该任务
 - `_task` 在 `_lock` 内维护当前未完成的 `SyncTask`（封装任务 `Job`、共享 `CompletableDeferred<Result<T>>` 和等待计数 `waiters`）；锁内只创建 `LAZY` 任务并更新 `_task`，`cancel`、`start` 和 `complete` 均在锁外执行
 - 已有等待方（`current.waiters > 0`）时，新调用直接递增 `waiters` 复用同一个 `CompletableDeferred`
-- 无等待方（`current.waiters == 0`）但上一次任务尚未结束时：`cancelJobWhenFirstSync` 为 `true` 则新建 `SyncTask` 替换 `_task` 并在锁外取消旧 `Job`，为 `false` 则直接递增 `waiters` 复用上一次任务
+- 无等待方（`current == null || current.waiters == 0`）时新建 `SyncTask` 替换 `_task`，并在锁外取消尚未结束的旧 `Job` 再启动新任务
 - `doSync` 用 `_mutex.withLock` 串行保护 `block`（含 `NonCancellable` 清理和子协程等待），锁内执行 `block` 前校验 `_task?.job === syncJob` 和 `ensureActive()`，防止被顶替的任务进入 `block`
 - 普通异常和 `Error` 包装为 `Result.failure`，`block` 抛出的 `CancellationException` 在调用方未取消时原样重抛，调用方自身已取消时优先抛出调用方的取消原因
 
@@ -231,7 +231,7 @@
 | `LoaderReferenceTest` | `load` 与 `tryLoad` 在成功、失败和取消后释放结果、异常数据、取消数据和回调闭包，被替换或被 `cancel`、`cancelAndJoin` 取消后释放回调闭包，含排队加载、新加载仍在运行和旧任务仍在清理时 |
 | `MutatorTest` | 任务登记、取消和顶替，上下文探针，`cancel` 与 `cancelAndJoin` 的取消顺序，`isBusy` 和 `isBusyFlow` 在任务各阶段的取值，`isBusyFlow` 的序列，以及加锁范围、判忙和状态同步的保护用例 |
 | `MutexTest` | 互斥、锁释放、调用方已取消时不执行 `action`、子协程生命周期、嵌套和 Flow 上下文约束 |
-| `SyncerTest` | 主线程执行与 `.immediate` 回退、多协程共享结果、异常与取消传播、子协程生命周期、调用方取消后任务继续执行、`cancelJobWhenFirstSync` 两种模式（含多波顶替与清理等待）、嵌套调用、内联重入、多线程压力和引用释放 |
+| `SyncerTest` | 主线程执行与 `.immediate` 回退、多协程共享结果、异常与取消传播、子协程生命周期、调用方取消后任务继续执行、无等待方重入时取消旧任务与清理等待（含多波顶替）、嵌套调用、内联重入、多线程压力和引用释放 |
 
 ## 审查约定
 

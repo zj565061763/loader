@@ -18,7 +18,7 @@ interface FSyncer<T> {
   /**
    * 触发或等待同步完成并返回结果
    *
-   * 当前没有协程在等待时触发同步任务，否则直接等待当前同步任务的结果；
+   * 当前没有协程在等待时触发同步任务，若上一次任务尚未结束则先取消它并等待结束后重新执行，已有协程在等待时直接复用当前任务的结果；
    * 同步任务一旦发起，即使所有调用方都取消也会继续执行。
    * 调用方自身被取消时抛出其取消异常，不影响其他等待中的调用方。
    *
@@ -35,23 +35,17 @@ interface FSyncer<T> {
 /**
  * 创建一个[FSyncer]
  *
- * @param cancelJobWhenFirstSync 第一个协程触发[FSyncer.sync]而上一次任务尚未结束时，为 true 则取消上一次任务并重新执行，为 false 则复用上一次任务的结果
  * @param block 在主线程执行的同步回调
  */
 fun <T> FSyncer(
-  cancelJobWhenFirstSync: Boolean = true,
   block: suspend () -> T,
 ): FSyncer<T> {
-  return SyncerImpl(
-    cancelJobWhenFirstSync = cancelJobWhenFirstSync,
-    block = block,
-  )
+  return SyncerImpl(block)
 }
 
 //-------------------- impl --------------------
 
 private class SyncerImpl<T>(
-  private val cancelJobWhenFirstSync: Boolean,
   private val block: suspend () -> T,
 ) : FSyncer<T> {
   private val _scope = CoroutineScope(SupervisorJob())
@@ -78,26 +72,21 @@ private class SyncerImpl<T>(
     return result.onFailure { if (it is CancellationException) throw it }
   }
 
-  /** 获取可复用的同步任务，或按需取消旧任务并启动新任务 */
+  /** 已有等待方时复用当前任务，否则取消旧任务并启动新任务 */
   private fun acquireTask(): SyncTask<T> {
     val task: SyncTask<T>
     val prevJob: Job?
-    val isNew: Boolean
     synchronized(_lock) {
       val current = _task
-      if (current != null && (current.waiters > 0 || !cancelJobWhenFirstSync)) {
+      if (current != null && current.waiters > 0) {
         current.waiters++
-        task = current
-        prevJob = null
-        isNew = false
-      } else {
-        task = createTask().also { _task = it }
-        prevJob = current?.job
-        isNew = true
+        return current
       }
+      task = createTask().also { _task = it }
+      prevJob = current?.job
     }
     prevJob?.cancel()
-    if (isNew) task.job.start()
+    task.job.start()
     return task
   }
 

@@ -129,7 +129,7 @@ class SyncerTest {
   fun `test multiple coroutines share single block execution`() {
     runSyncTest {
       var invokeCount = 0
-      val syncer = FSyncer(cancelJobWhenFirstSync = true) {
+      val syncer = FSyncer {
         invokeCount++
         delay(1.seconds)
         Any()
@@ -292,7 +292,7 @@ class SyncerTest {
     runSyncTest {
       var runCount = 0
       var jobCancelled = false
-      val syncer = FSyncer(cancelJobWhenFirstSync = true) {
+      val syncer = FSyncer {
         runCount++
         try {
           delay(1.seconds)
@@ -334,11 +334,11 @@ class SyncerTest {
   }
 
   @Test
-  fun `test cancelJobWhenFirstSync true cancels orphan job waits cleanup and runs new block`() {
+  fun `test first sync cancels orphan job waits cleanup and runs new block`() {
     runSyncTest {
       val events = mutableListOf<String>()
       var attempt = 0
-      val syncer = FSyncer(cancelJobWhenFirstSync = true) {
+      val syncer = FSyncer {
         val id = ++attempt
         events.add("start-$id")
         try {
@@ -373,12 +373,12 @@ class SyncerTest {
   }
 
   @Test
-  fun `test cancelJobWhenFirstSync true multi-wave replacement skips intermediate queued job`() {
+  fun `test multi-wave replacement skips intermediate queued job`() {
     runSyncTest {
       val events = mutableListOf<String>()
       val cleanupGate = CompletableDeferred<Unit>()
       var runId = 0
-      val syncer = FSyncer(cancelJobWhenFirstSync = true) {
+      val syncer = FSyncer {
         val id = ++runId
         events.add("start-$id")
         if (id == 1) {
@@ -415,35 +415,6 @@ class SyncerTest {
 
       assertEquals(2, w3.await().getOrThrow())
       assertEquals(listOf("start-1", "cleanup-1", "start-2", "finish-2"), events)
-    }
-  }
-
-  @Test
-  fun `test cancelJobWhenFirstSync false reuses running orphan job without extra run`() {
-    runSyncTest {
-      val events = mutableListOf<String>()
-      var attempt = 0
-      val syncer = FSyncer(cancelJobWhenFirstSync = false) {
-        val id = ++attempt
-        events.add("start-$id")
-        delay(1.seconds)
-        events.add("finish-$id")
-        "result-$id"
-      }
-
-      val caller1 = launch { syncer.sync() }
-      runCurrent()
-      assertEquals(listOf("start-1"), events)
-
-      // 调用方 1 取消，任务 1 仍在执行
-      caller1.cancelAndJoin()
-
-      // 新的第一个协程进入，cancelJobWhenFirstSync = false 时不取消任务 1，直接复用任务 1 的结果
-      val caller2 = async { syncer.sync() }
-      advanceUntilIdle()
-
-      assertEquals("result-1", caller2.await().getOrThrow())
-      assertEquals(listOf("start-1", "finish-1"), events)
     }
   }
 
@@ -520,7 +491,7 @@ class SyncerTest {
       val inBlock = AtomicBoolean(false)
       val overlapDetected = AtomicBoolean(false)
       val counter = AtomicInteger(0)
-      val syncer = FSyncer(cancelJobWhenFirstSync = true) {
+      val syncer = FSyncer {
         if (!inBlock.compareAndSet(false, true)) {
           overlapDetected.set(true)
         }
