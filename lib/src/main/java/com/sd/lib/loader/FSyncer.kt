@@ -31,7 +31,7 @@ interface FSyncer<T> {
    * 同步会等回调内用当前协程上下文启动的子协程结束，子协程的普通异常同样包装为[Result.failure]。
    *
    * 同步回调内不能调用同一实例的[sync]（[cancel]除外），否则抛出[IllegalStateException]，不捕获的话会包装为[Result.failure]。
-   * 嵌套检测依赖协程上下文，通过[runBlocking]、新线程或新的根协程作用域调用时检测不到，可能死锁。
+   * 嵌套检测依赖协程上下文，而同步回调不继承调用方的上下文，通过[runBlocking]、新线程、新的根协程作用域或经由其他[FSyncer]间接调用时检测不到，可能死锁。
    * 在同步回调内启动的协程如果继承了上下文但换成独立`Job`，同步结束后调用[sync]仍会抛出[IllegalStateException]。
    */
   suspend fun sync(): Result<T>

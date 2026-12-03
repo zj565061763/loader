@@ -142,7 +142,7 @@
 ### `FSyncer`
 
 - `sync` 在入口先执行 `_mutex.checkNested()` 和 `ensureActive()`，避免嵌套调用死锁，也避免已取消的调用方启动任务或取消运行中的任务
-- `block` 在独立的 `CoroutineScope(SupervisorJob())` 中通过 `Dispatchers.Main.immediate`（不支持 `.immediate` 时回退 `Dispatchers.Main`）执行；任务一旦发起，所有等待方都取消也不会取消该任务
+- `block` 在独立的 `CoroutineScope(SupervisorJob())` 中通过 `Dispatchers.Main.immediate`（不支持 `.immediate` 时回退 `Dispatchers.Main`）执行，不继承调用方的协程上下文（经由其他 `FSyncer` 间接调用时无法检测嵌套，公开 KDoc 必须持续说明）；任务一旦发起，所有等待方都取消也不会取消该任务
 - `_task` 在 `_lock` 内维护当前可复用的 `SyncTask`（封装任务 `Job`、共享 `CompletableDeferred<Result<T>>`、等待计数 `waiters` 和取消原因 `cancelCause`）；锁内只创建 `LAZY` 任务并更新 `_task`，`cancel`、`start` 和 `complete` 均在锁外执行
 - 已有等待方（`current.waiters > 0`）时，新调用直接递增 `waiters` 复用同一个 `CompletableDeferred`
 - 无等待方（`current == null || current.waiters == 0`）时新建 `SyncTask` 替换 `_task`，并在锁外取消尚未结束的旧 `Job` 再启动新任务
@@ -208,7 +208,7 @@
 - 各持锁用例的搭建要点写在用例注释里，例如确认登记尚未清空、等目标线程进入 `WAITING` 再持锁
 - 借 `newBusyCause()` 持锁的用例依赖忙异常在 `_lock` 内创建；把 `newBusyCause()` 挪到锁外时要同步改写这些用例
 - 判忙不看字段是否为 `null` 的持锁用例依赖 `_lock` 可重入，以及 `mutateOrThrow` 的判忙复用 `isBusy`
-- 用反射的用例依赖私有字段名 `_mutator`、`_job`、`_runningJob`、`_lock`、`_isBusyFlow`，字段改名时要同步修改
+- 用反射的用例依赖私有字段名 `_mutator`、`_job`、`_runningJob`、`_lock`、`_isBusyFlow`、`_task`、`job`、`cancelCause`，字段改名时要同步修改
 - 复查用例依赖协程库的内部实现：`MutableStateFlow` 赋值时对自身加锁；实现变了用例会在 `BLOCKED` 断言处失败，不会静默通过
 - 单线程下 `isBusy` 与 `isBusyFlow.value` 在所有可观察的时刻都相等，不持锁的用例区分不了两者
 - 多线程压力用例发现不了去掉复查：出错需要线程恰好在读取和赋值之间被抢占，3000 轮撞不上
