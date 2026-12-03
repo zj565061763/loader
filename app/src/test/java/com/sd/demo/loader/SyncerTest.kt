@@ -6,6 +6,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainCoroutineDispatcher
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -20,6 +21,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -28,6 +30,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -218,6 +221,49 @@ class SyncerTest {
       assertTrue(d2.await().exceptionOrNull() is FLoader.BusyCancellationException)
 
       busyHolder.cancelAndJoin()
+
+      // 直接抛出带业务字段的自定义取消异常时，原样抛给所有等待方且不影响后续同步
+      val customCause = CustomCancellationException(99)
+      var shouldThrowCancel = true
+      val customCancelSyncer = FSyncer {
+        delay(100.milliseconds)
+        if (shouldThrowCancel) throw customCause
+        "ok"
+      }
+
+      val c1 = async { runCatching { customCancelSyncer.sync() } }
+
+      val c2 = async { runCatching { customCancelSyncer.sync() } }
+
+      advanceUntilIdle()
+      assertSame(customCause, c1.await().exceptionOrNull())
+      assertSame(customCause, c2.await().exceptionOrNull())
+
+      shouldThrowCancel = false
+      assertEquals("ok", customCancelSyncer.sync().getOrThrow())
+
+      // block 主动取消自身上下文时，同样将取消原因原样传给所有等待方并释放任务登记
+      val selfCancelCause = CustomCancellationException(88)
+      var shouldSelfCancel = true
+      val selfCancelSyncer = FSyncer {
+        delay(100.milliseconds)
+        if (shouldSelfCancel) {
+          currentCoroutineContext().cancel(selfCancelCause)
+          awaitCancellation()
+        }
+        "recovered"
+      }
+
+      val s1 = async { runCatching { selfCancelSyncer.sync() } }
+
+      val s2 = async { runCatching { selfCancelSyncer.sync() } }
+
+      advanceUntilIdle()
+      assertSame(selfCancelCause, s1.await().exceptionOrNull())
+      assertSame(selfCancelCause, s2.await().exceptionOrNull())
+
+      shouldSelfCancel = false
+      assertEquals("recovered", selfCancelSyncer.sync().getOrThrow())
     }
   }
 
@@ -284,6 +330,114 @@ class SyncerTest {
       // 所有调用方取消后，已发起的 block 任务仍继续执行至结束
       advanceUntilIdle()
       assertTrue(blockFinished)
+    }
+  }
+
+  @Test
+  fun `test partial caller cancellation including initiator keeps task shared`() {
+    runSyncTest {
+      var invokeCount = 0
+      var jobCancelled = false
+      val syncer = FSyncer {
+        invokeCount++
+        try {
+          delay(1.seconds)
+          Any()
+        } catch (e: CancellationException) {
+          jobCancelled = true
+          throw e
+        }
+      }
+
+      val cancelCause = CustomCancellationException(1)
+      var c1Thrown: Throwable? = null
+      val c1 = launch {
+        c1Thrown = runCatching { syncer.sync() }.exceptionOrNull()
+      }
+
+      val c2 = async { syncer.sync() }
+
+      runCurrent()
+      assertEquals(1, invokeCount)
+
+      // 首个发起者取消后仍有其他等待方，任务不中断
+      c1.cancel(cancelCause)
+      runCurrent()
+      assertSame(cancelCause, c1Thrown)
+      assertFalse(jobCancelled)
+
+      // 期间新加入的调用方继续复用当前任务，不会取消重建
+      val c3 = async { syncer.sync() }
+      runCurrent()
+      assertEquals(1, invokeCount)
+      assertFalse(jobCancelled)
+
+      advanceUntilIdle()
+      val r2 = c2.await().getOrThrow()
+      val r3 = c3.await().getOrThrow()
+      assertEquals(1, invokeCount)
+      assertFalse(jobCancelled)
+      assertSame(r2, r3)
+    }
+  }
+
+  @Test
+  fun `test caller cancelled before resuming throws caller cause over success or block cancellation`() {
+    runSyncTest {
+      // block 正常返回，但调用方在恢复执行前已被取消，应抛出调用方的取消原因而非返回成功结果
+      val callerScheduler1 = TestCoroutineScheduler()
+      val callerDispatcher1 = StandardTestDispatcher(callerScheduler1)
+      val okSyncer = FSyncer {
+        delay(100.milliseconds)
+        "ok"
+      }
+
+      val callerCause1 = CustomCancellationException(10)
+      var thrown1: Throwable? = null
+      val caller1 = CoroutineScope(callerDispatcher1).launch {
+        thrown1 = runCatching { okSyncer.sync() }.exceptionOrNull()
+      }
+      try {
+        callerScheduler1.runCurrent()
+        advanceUntilIdle()
+        assertFalse(caller1.isCompleted)
+
+        caller1.cancel(callerCause1)
+        callerScheduler1.runCurrent()
+        assertTrue(caller1.isCompleted)
+        assertSame(callerCause1, thrown1)
+      } finally {
+        caller1.cancel()
+        callerScheduler1.runCurrent()
+      }
+
+      // block 抛出其他取消异常，但调用方自身也已取消，应优先抛出调用方的取消原因
+      val callerScheduler2 = TestCoroutineScheduler()
+      val callerDispatcher2 = StandardTestDispatcher(callerScheduler2)
+      val blockCancelCause = CustomCancellationException(20)
+      val cancelSyncer = FSyncer<String> {
+        delay(100.milliseconds)
+        throw blockCancelCause
+      }
+
+      val callerCause2 = CustomCancellationException(21)
+      var thrown2: Throwable? = null
+      val caller2 = CoroutineScope(callerDispatcher2).launch {
+        thrown2 = runCatching { cancelSyncer.sync() }.exceptionOrNull()
+      }
+      try {
+        callerScheduler2.runCurrent()
+        advanceUntilIdle()
+        assertFalse(caller2.isCompleted)
+
+        caller2.cancel(callerCause2)
+        callerScheduler2.runCurrent()
+        assertTrue(caller2.isCompleted)
+        assertSame(callerCause2, thrown2)
+      } finally {
+        caller2.cancel()
+        callerScheduler2.runCurrent()
+      }
     }
   }
 
@@ -446,6 +600,104 @@ class SyncerTest {
   }
 
   @Test
+  fun `test orphan job failure or cleanup failure does not block subsequent sync`() {
+    runSyncTest {
+      // 所有等待方取消后，孤儿任务在后台抛出普通异常或 Error，不影响后续同步
+      var mode = 0
+      val syncer = FSyncer {
+        when (++mode) {
+          1 -> {
+            delay(500.milliseconds)
+            throw BusinessException(1)
+          }
+          2 -> {
+            delay(500.milliseconds)
+            throw BusinessError(2)
+          }
+          else -> mode
+        }
+      }
+
+      val c1 = launch { syncer.sync() }
+      runCurrent()
+      c1.cancelAndJoin()
+      advanceUntilIdle()
+
+      val c2 = launch { syncer.sync() }
+      runCurrent()
+      c2.cancelAndJoin()
+      advanceUntilIdle()
+
+      assertEquals(3, syncer.sync().getOrThrow())
+
+      // 孤儿任务被新 sync 取消后在 finally 清理中抛出异常，不会篡改新任务状态或阻塞新任务
+      val events = mutableListOf<String>()
+      var attempt = 0
+      val cleanupFailSyncer = FSyncer {
+        val id = ++attempt
+        events.add("start-$id")
+        if (id == 1) {
+          try {
+            awaitCancellation()
+          } finally {
+            withContext(NonCancellable) {
+              delay(200.milliseconds)
+              events.add("cleanup-throw-1")
+            }
+            throw BusinessException(3)
+          }
+        } else {
+          events.add("finish-$id")
+          id
+        }
+      }
+
+      val w1 = launch { cleanupFailSyncer.sync() }
+      runCurrent()
+      w1.cancelAndJoin()
+
+      val w2 = async { cleanupFailSyncer.sync() }
+      advanceUntilIdle()
+
+      assertEquals(2, w2.await().getOrThrow())
+      assertEquals(listOf("start-1", "cleanup-throw-1", "start-2", "finish-2"), events)
+    }
+  }
+
+  @Test
+  fun `test nested sync from detached coroutine with inherited context after sync finished`() {
+    runSyncTest {
+      val release = CompletableDeferred<Unit>()
+      val detachedJob = Job()
+      var nestedError: Throwable? = null
+      lateinit var syncer: FSyncer<Int>
+      syncer = FSyncer {
+        // 继承当前上下文但换成独立 Job 的协程不挂在当前同步上，却带着嵌套标记
+        CoroutineScope(currentCoroutineContext() + detachedJob).launch {
+          release.await()
+          nestedError = runCatching { syncer.sync() }.exceptionOrNull()
+        }
+        1
+      }
+
+      try {
+        assertEquals(1, syncer.sync().getOrThrow())
+
+        // 同步已结束，该独立协程调用同一实例仍抛出 Nested invoke
+        release.complete(Unit)
+        runCurrent()
+        assertTrue(nestedError is IllegalStateException)
+        assertFalse(nestedError is CancellationException)
+        assertEquals("Nested invoke", nestedError?.message)
+        assertEquals(1, syncer.sync().getOrThrow())
+      } finally {
+        release.complete(Unit)
+        detachedJob.cancel()
+      }
+    }
+  }
+
+  @Test
   fun `test unconfined caller reentrant sync upon completion starts next round`() {
     runTest {
       Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
@@ -461,6 +713,37 @@ class SyncerTest {
         secondResult = syncer.sync().getOrThrow()
       }
       job.join()
+
+      assertEquals(2, secondResult)
+      assertEquals(2, count)
+    }
+  }
+
+  @Test
+  fun `test unconfined caller reentrant sync in cancellation finally starts next round`() {
+    runTest {
+      Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+      var count = 0
+      val syncer = FSyncer {
+        val id = ++count
+        if (id == 1) {
+          awaitCancellation()
+        } else {
+          id
+        }
+      }
+
+      var secondResult = 0
+      val job = launch(UnconfinedTestDispatcher(testScheduler)) {
+        try {
+          syncer.sync()
+        } finally {
+          withContext(NonCancellable) {
+            secondResult = syncer.sync().getOrThrow()
+          }
+        }
+      }
+      job.cancelAndJoin()
 
       assertEquals(2, secondResult)
       assertEquals(2, count)
@@ -499,6 +782,11 @@ class SyncerTest {
           assertTrue(Thread.currentThread() === mainThreadRef.get())
           delay(1.milliseconds)
           counter.incrementAndGet()
+        } catch (e: CancellationException) {
+          withContext(NonCancellable) {
+            yield()
+          }
+          throw e
         } finally {
           inBlock.set(false)
         }
@@ -507,12 +795,16 @@ class SyncerTest {
       val workerDispatcher = workerExecutor.asCoroutineDispatcher()
       runBlocking(workerDispatcher) {
         repeat(200) { round ->
+          // 每 4 轮整波全部取消，覆盖多线程下 waiters 归零与孤儿任务被下一波取消顶替的竞争
+          val cancelAll = (round % 4) == 0
           val jobs = (0 until 6).map { idx ->
-            val shouldCancel = ((round + idx) % 3) == 0
+            val shouldCancel = cancelAll || (((round + idx) % 3) == 0)
             async {
               if (shouldCancel) {
                 val child = launch { syncer.sync() }
-                delay(1.milliseconds)
+                if ((idx % 2) == 0) {
+                  delay(1.milliseconds)
+                }
                 child.cancelAndJoin()
                 -1
               } else {
@@ -523,6 +815,7 @@ class SyncerTest {
           val results = jobs.awaitAll().filter { it > 0 }
           results.forEach { assertTrue(it > 0) }
         }
+        assertTrue(syncer.sync().getOrThrow() > 0)
       }
 
       assertFalse(overlapDetected.get())
@@ -541,17 +834,49 @@ class SyncerTest {
     }
 
     assertReleased(syncer) {
-      sync().getOrThrow()
+      syncer.sync().getOrThrow()
     }
 
     produceError = true
     assertReleased(syncer) {
-      val err = sync().exceptionOrNull() as PayloadException
+      val err = syncer.sync().exceptionOrNull() as PayloadException
       err.payload
     }
   }
 
-  private fun assertReleased(syncer: FSyncer<Any>, block: suspend FSyncer<Any>.() -> Any) {
+  @Test(timeout = 10_000)
+  fun `test orphan job releases result and exception references after background completion`() {
+    var produceError = false
+    val holder = AtomicReference<Any?>()
+    val syncer = FSyncer {
+      delay(100.milliseconds)
+      if (produceError) {
+        val payload = Any()
+        holder.set(payload)
+        throw PayloadException(payload)
+      }
+      Any().also { holder.set(it) }
+    }
+
+    assertReleased(syncer) {
+      val caller = launch { syncer.sync() }
+      runCurrent()
+      caller.cancelAndJoin()
+      advanceUntilIdle()
+      checkNotNull(holder.getAndSet(null))
+    }
+
+    produceError = true
+    assertReleased(syncer) {
+      val caller = launch { syncer.sync() }
+      runCurrent()
+      caller.cancelAndJoin()
+      advanceUntilIdle()
+      checkNotNull(holder.getAndSet(null))
+    }
+  }
+
+  private fun assertReleased(syncer: FSyncer<Any>, block: suspend TestScope.() -> Any) {
     val queue = ReferenceQueue<Any>()
     val reference = loadSyncReference(syncer, queue, block)
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
@@ -569,12 +894,13 @@ class SyncerTest {
   private fun loadSyncReference(
     syncer: FSyncer<Any>,
     queue: ReferenceQueue<Any>,
-    block: suspend FSyncer<Any>.() -> Any,
+    block: suspend TestScope.() -> Any,
   ): WeakReference<Any> {
     var reference: WeakReference<Any>? = null
     runSyncTest {
-      reference = WeakReference(syncer.block(), queue)
+      reference = WeakReference(block(), queue)
     }
+    Reference.reachabilityFence(syncer)
     return checkNotNull(reference)
   }
 
