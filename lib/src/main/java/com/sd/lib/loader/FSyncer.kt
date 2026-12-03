@@ -19,7 +19,8 @@ interface FSyncer<T> {
   /**
    * 触发或等待同步完成并返回结果
    *
-   * 当前没有协程在等待时触发同步任务，若上一次任务尚未结束则先取消它并等待结束后重新执行，已有协程在等待时直接复用当前任务的结果；
+   * 当前没有协程在等待时触发同步任务，若上一次任务尚未结束则先取消它并等待结束后重新执行；
+   * 已有协程在等待时，[restart]为 false 则直接复用当前任务的结果，为 true 则取消当前任务并等待结束后重新执行，已在等待的协程不会被取消，继续等待重新执行的结果。
    * 同步任务一旦发起，即使所有调用方都取消也会继续执行。
    * 调用方已取消时直接抛出其取消异常，不会触发同步或取消运行中的任务；
    * 等待期间被取消时同样抛出其取消异常，不影响其他等待中的调用方；
@@ -33,8 +34,10 @@ interface FSyncer<T> {
    * 同步回调内不能调用同一实例的[sync]（[cancel]除外），否则抛出[IllegalStateException]，不捕获的话会包装为[Result.failure]。
    * 嵌套检测依赖协程上下文，而同步回调不继承调用方的上下文，通过[runBlocking]、新线程、新的根协程作用域或经由其他[FSyncer]间接调用时检测不到，可能死锁。
    * 在同步回调内启动的协程如果继承了上下文但换成独立`Job`，同步结束后调用[sync]仍会抛出[IllegalStateException]。
+   *
+   * @param restart 为 true 时取消正在执行的同步任务并重新执行，已在等待的协程继续等待新结果
    */
-  suspend fun sync(): Result<T>
+  suspend fun sync(restart: Boolean = false): Result<T>
 
   /**
    * 取消调用时已发起的同步任务，不等待取消完成，之后发起的[sync]不受影响。
@@ -66,15 +69,15 @@ private class SyncerImpl<T>(
   private val _scope = CoroutineScope(SupervisorJob())
   private val _mutex = FMutex()
 
-  /** 保护[_task]及其等待计数与取消原因，锁内不能挂起或执行外部回调 */
+  /** 保护[_task]及其内部状态，锁内不能挂起或执行外部回调 */
   private val _lock = Any()
   private var _task: SyncTask<T>? = null
 
-  override suspend fun sync(): Result<T> {
+  override suspend fun sync(restart: Boolean): Result<T> {
     _mutex.checkNested()
     currentCoroutineContext().ensureActive()
 
-    val task = acquireTask()
+    val task = acquireTask(restart)
     val result = try {
       task.deferred.await()
     } finally {
@@ -98,72 +101,96 @@ private class SyncerImpl<T>(
     job.cancel(cause)
   }
 
-  /** 已有等待方时复用当前任务，否则取消旧任务并启动新任务 */
-  private fun acquireTask(): SyncTask<T> {
+  /** 已有等待方且不重启时复用当前任务，否则取消旧执行协程并启动新协程 */
+  private fun acquireTask(restart: Boolean): SyncTask<T> {
     val task: SyncTask<T>
     val prevJob: Job?
+    val newJob: Job
     synchronized(_lock) {
       val current = _task
       if (current != null && current.waiters > 0) {
+        if (!restart) {
+          current.waiters++
+          return current
+        }
+        prevJob = current.job
+        newJob = createJob(current).also { current.job = it }
         current.waiters++
-        return current
+        task = current
+      } else {
+        task = SyncTask<T>().also {
+          it.job = createJob(it)
+          _task = it
+        }
+        prevJob = current?.job
+        newJob = task.job
       }
-      task = createTask().also { _task = it }
-      prevJob = current?.job
     }
     prevJob?.cancel()
-    task.job.start()
+    newJob.start()
     return task
   }
 
-  /** 创建惰性启动的同步任务，串行在主线程执行[block] */
-  private fun createTask(): SyncTask<T> {
-    val task = SyncTask<T>()
-    val job = _scope.launch(mainImmediateDispatcher(), start = CoroutineStart.LAZY) {
-      val result = doSync(task) ?: return@launch
-      completeTask(task, result)
-    }
-    task.job = job
-    job.invokeOnCompletion { cause ->
-      if (cause != null) {
-        completeTask(task, Result.failure(cause))
+  /** 创建惰性启动的同步执行协程，串行在主线程执行[block] */
+  private fun createJob(task: SyncTask<T>): Job {
+    return _scope.launch(mainImmediateDispatcher(), start = CoroutineStart.LAZY) {
+      val currentJob = coroutineContext[Job]!!
+      val result = doSync(task, currentJob) ?: return@launch
+      completeTask(task, currentJob, result)
+    }.also { job ->
+      job.invokeOnCompletion { cause ->
+        if (cause != null) {
+          completeTask(task, job, Result.failure(cause))
+        }
       }
     }
-    return task
   }
 
-  /** 在互斥锁内校验任务未被取消或顶替后执行[block]，任务自身未取消时将异常包装为[Result.failure] */
-  private suspend fun doSync(task: SyncTask<T>): Result<T>? {
+  /** 在互斥锁内校验协程未被取消或顶替后执行[block]，协程自身未取消时将异常包装为[Result.failure] */
+  private suspend fun doSync(
+    task: SyncTask<T>,
+    job: Job,
+  ): Result<T>? {
     return try {
       _mutex.withLock {
         val isCurrent = synchronized(_lock) {
-          val cause = task.cancelCause
-          if (cause != null) throw cause
-          _task === task
+          if (task.job !== job) {
+            false
+          } else {
+            val cause = task.cancelCause
+            if (cause != null) throw cause
+            _task === task
+          }
         }
         if (!isCurrent) return@withLock null
         currentCoroutineContext().ensureActive()
         Result.success(block())
       }
     } catch (e: Throwable) {
-      if (e is CancellationException) {
-        currentCoroutineContext().ensureActive()
-      }
+      currentCoroutineContext().ensureActive()
       Result.failure(e)
     }
   }
 
-  /** 若仍是当前任务则清空[_task]，并在锁外完成[SyncTask.deferred] */
+  /** 仍是[task]的当前执行协程时，按需清空[_task]并在锁外完成[SyncTask.deferred] */
   private fun completeTask(
     task: SyncTask<T>,
+    job: Job,
     result: Result<T>,
   ) {
-    synchronized(_lock) {
-      if (_task === task) {
-        _task = null
+    val shouldComplete = synchronized(_lock) {
+      if (task.job !== job) {
+        false
+      } else {
+        if (_task === task) {
+          _task = null
+        }
+        true
       }
     }
-    task.deferred.complete(result)
+    if (shouldComplete) {
+      task.deferred.complete(result)
+    }
   }
 
   private class SyncTask<T> {

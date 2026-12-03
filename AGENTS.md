@@ -143,12 +143,12 @@
 
 - `sync` 在入口先执行 `_mutex.checkNested()` 和 `ensureActive()`，避免嵌套调用死锁，也避免已取消的调用方启动任务或取消运行中的任务
 - `block` 在独立的 `CoroutineScope(SupervisorJob())` 中通过 `Dispatchers.Main.immediate`（不支持 `.immediate` 时回退 `Dispatchers.Main`）执行，不继承调用方的协程上下文（经由其他 `FSyncer` 间接调用时无法检测嵌套，公开 KDoc 必须持续说明）；任务一旦发起，所有等待方都取消也不会取消该任务
-- `_task` 在 `_lock` 内维护当前可复用的 `SyncTask`（封装任务 `Job`、共享 `CompletableDeferred<Result<T>>`、等待计数 `waiters` 和取消原因 `cancelCause`）；锁内只创建 `LAZY` 任务并更新 `_task`，`cancel`、`start` 和 `complete` 均在锁外执行
-- 已有等待方（`current.waiters > 0`）时，新调用直接递增 `waiters` 复用同一个 `CompletableDeferred`
-- 无等待方（`current == null || current.waiters == 0`）时新建 `SyncTask` 替换 `_task`，并在锁外取消尚未结束的旧 `Job` 再启动新任务
-- `cancel` 不做嵌套检查，锁内取出并清空 `_task`、记录 `cancelCause = FSyncer.ManualCancellationException()`，锁外取消 `Job`，使之后的 `sync` 不复用已取消任务，等待旧任务的 `sync` 在清理结束后收到 `ManualCancellationException`
-- `doSync` 用 `_mutex.withLock` 串行保护 `block`（含 `NonCancellable` 清理和子协程等待），锁内执行 `block` 前先检查 `task.cancelCause`（避免锁外 `job.cancel` 尚未执行时提前返回导致等待方挂起），再校验 `_task === task` 和 `ensureActive()` 拦截被顶替的孤儿任务
-- `completeTask` 只在 `_task === task` 时清空 `_task`，并在锁外无条件完成该任务自身的 `deferred`，确保被 `cancel()` 解绑的任务仍能唤醒其等待方
+- `_task` 在 `_lock` 内维护当前可复用的 `SyncTask`（封装当前执行协程 `job`、共享 `CompletableDeferred<Result<T>>`、等待计数 `waiters` 和取消原因 `cancelCause`）；锁内只创建 `LAZY` 协程并更新状态，`cancel`、`start` 和 `complete` 均在锁外执行
+- 已有等待方（`current.waiters > 0`）时，`restart = false` 直接递增 `waiters` 复用同一个 `CompletableDeferred`；`restart = true` 递增 `waiters` 复用同一个 `SyncTask`（已在等待的调用方不取消，继续等待新结果），同时新建 `LAZY` 协程替换 `current.job`，并在锁外取消旧 `Job` 再启动新协程
+- 无等待方（`current == null || current.waiters == 0`）时新建 `SyncTask` 替换 `_task`，并在锁外取消尚未结束的旧 `Job` 再启动新协程
+- `cancel` 不做嵌套检查，锁内取出并清空 `_task`、记录 `cancelCause = FSyncer.ManualCancellationException()`，锁外取消当前 `current.job`，使之后的 `sync` 不复用已取消任务，等待中的 `sync` 在任务结束后收到 `ManualCancellationException`
+- `doSync` 用 `_mutex.withLock` 串行保护 `block`（含 `NonCancellable` 清理和子协程等待），锁内执行 `block` 前先校验 `task.job === job` 拦截被 `restart = true` 顶替的旧协程，再检查 `task.cancelCause`（避免锁外 `job.cancel` 尚未执行时提前返回导致等待方挂起），最后校验 `_task === task` 和 `ensureActive()` 拦截被顶替的孤儿任务
+- `completeTask` 在锁内校验 `task.job === job`（被 `restart = true` 顶替的旧协程既不清空 `_task` 也不完成 `deferred`），若 `_task === task` 则清空 `_task`，并在锁外完成该任务自身的 `deferred`，确保被 `cancel()` 解绑的任务仍能唤醒其等待方
 - 普通异常和 `Error` 包装为 `Result.failure`，`block` 抛出的 `CancellationException` 在调用方未取消时原样重抛，调用方自身已取消时优先抛出调用方的取消原因
 
 ## 测试约定
@@ -208,7 +208,7 @@
 - 各持锁用例的搭建要点写在用例注释里，例如确认登记尚未清空、等目标线程进入 `WAITING` 再持锁
 - 借 `newBusyCause()` 持锁的用例依赖忙异常在 `_lock` 内创建；把 `newBusyCause()` 挪到锁外时要同步改写这些用例
 - 判忙不看字段是否为 `null` 的持锁用例依赖 `_lock` 可重入，以及 `mutateOrThrow` 的判忙复用 `isBusy`
-- 用反射的用例依赖私有字段名 `_mutator`、`_job`、`_runningJob`、`_lock`、`_isBusyFlow`、`_task`、`job`、`cancelCause`，字段改名时要同步修改
+- 用反射的用例依赖私有成员名 `_mutator`、`_job`、`_runningJob`、`_lock`、`_isBusyFlow`、`_task`、`job`、`cancelCause`、`createJob`，改名时要同步修改
 - 复查用例依赖协程库的内部实现：`MutableStateFlow` 赋值时对自身加锁；实现变了用例会在 `BLOCKED` 断言处失败，不会静默通过
 - 单线程下 `isBusy` 与 `isBusyFlow.value` 在所有可观察的时刻都相等，不持锁的用例区分不了两者
 - 多线程压力用例发现不了去掉复查：出错需要线程恰好在读取和赋值之间被抢占，3000 轮撞不上
@@ -233,7 +233,7 @@
 | `LoaderReferenceTest` | `load` 与 `tryLoad` 在成功、失败和取消后释放结果、异常数据、取消数据和回调闭包，被替换或被 `cancel`、`cancelAndJoin` 取消后释放回调闭包，含排队加载、新加载仍在运行和旧任务仍在清理时 |
 | `MutatorTest` | 任务登记、取消和顶替，上下文探针，`cancel` 与 `cancelAndJoin` 的取消顺序，`isBusy` 和 `isBusyFlow` 在任务各阶段的取值，`isBusyFlow` 的序列，以及加锁范围、判忙和状态同步的保护用例 |
 | `MutexTest` | 互斥、锁释放、调用方已取消时不执行 `action`、子协程生命周期、嵌套和 Flow 上下文约束 |
-| `SyncerTest` | 主线程执行与 `.immediate` 回退、多协程共享结果、异常与取消传播、子协程生命周期、调用方取消后任务继续执行、`cancel()` 主动取消与 `ManualCancellationException`、无等待方重入时取消旧任务与清理等待（含多波顶替）、嵌套调用、内联重入、多线程压力和引用释放 |
+| `SyncerTest` | 主线程执行与 `.immediate` 回退、多协程共享结果、`sync(restart = true)` 重启执行且已有等待方无感知续等、异常与取消传播、子协程生命周期、调用方取消后任务继续执行、`cancel()` 主动取消与 `ManualCancellationException`、无等待方重入时取消旧任务与清理等待（含多波顶替）、嵌套调用、内联重入、多线程压力和引用释放 |
 
 ## 审查约定
 
