@@ -20,7 +20,8 @@ interface FSyncer<T> {
    *
    * 当前没有协程在等待时触发同步任务，若上一次任务尚未结束则先取消它并等待结束后重新执行，已有协程在等待时直接复用当前任务的结果；
    * 同步任务一旦发起，即使所有调用方都取消也会继续执行。
-   * 调用方自身被取消时抛出其取消异常，不影响其他等待中的调用方。
+   * 调用方已取消时直接抛出其取消异常，不会触发同步或取消运行中的任务；
+   * 等待期间被取消时同样抛出其取消异常，不影响其他等待中的调用方。
    *
    * 同步回调在主线程执行，返回值包装为[Result.success]，普通异常包装为[Result.failure]，[CancellationException]原样抛出；
    * 同步会等回调内用当前协程上下文启动的子协程结束，子协程的普通异常同样包装为[Result.failure]。
@@ -107,6 +108,7 @@ private class SyncerImpl<T>(
     }
   }
 
+  /** 在互斥锁内校验任务未被顶替后执行[block]，任务自身未取消时将异常包装为[Result.failure] */
   private suspend fun doSync(syncJob: Job): Result<T>? {
     return try {
       _mutex.withLock {
@@ -123,6 +125,7 @@ private class SyncerImpl<T>(
     }
   }
 
+  /** 仍是当前任务时清空[_task]，并在锁外完成[deferred] */
   private fun completeIfCurrent(
     syncJob: Job,
     deferred: CompletableDeferred<Result<T>>,
