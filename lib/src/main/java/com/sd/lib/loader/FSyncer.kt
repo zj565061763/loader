@@ -65,7 +65,7 @@ private class SyncerImpl<T>(
     _mutex.checkNested()
     currentCoroutineContext().ensureActive()
 
-    val task = acquireTask(mainImmediateDispatcher())
+    val task = acquireTask()
     val result = try {
       task.deferred.await()
     } finally {
@@ -79,7 +79,7 @@ private class SyncerImpl<T>(
   }
 
   /** 获取可复用的同步任务，或按需取消旧任务并启动新任务 */
-  private fun acquireTask(dispatcher: CoroutineDispatcher): SyncTask<T> {
+  private fun acquireTask(): SyncTask<T> {
     val task: SyncTask<T>
     val prevJob: Job?
     val isNew: Boolean
@@ -91,7 +91,7 @@ private class SyncerImpl<T>(
         prevJob = null
         isNew = false
       } else {
-        task = createTask(dispatcher).also { _task = it }
+        task = createTask().also { _task = it }
         prevJob = current?.job
         isNew = true
       }
@@ -102,32 +102,19 @@ private class SyncerImpl<T>(
   }
 
   /** 创建惰性启动的同步任务，串行在主线程执行[block] */
-  private fun createTask(dispatcher: CoroutineDispatcher): SyncTask<T> {
+  private fun createTask(): SyncTask<T> {
     val deferred = CompletableDeferred<Result<T>>()
-    val job = _scope.launch(dispatcher, start = CoroutineStart.LAZY) {
+    return _scope.launch(mainImmediateDispatcher(), start = CoroutineStart.LAZY) {
       val syncJob = coroutineContext[Job]!!
       val result = doSync(syncJob) ?: return@launch
       completeIfCurrent(syncJob, deferred, result)
-    }.also { job ->
+    }.let { job ->
       job.invokeOnCompletion { cause ->
         if (cause != null) {
           completeIfCurrent(job, deferred, Result.failure(cause))
         }
       }
-    }
-    return SyncTask(job = job, deferred = deferred)
-  }
-
-  private fun completeIfCurrent(
-    syncJob: Job,
-    deferred: CompletableDeferred<Result<T>>,
-    result: Result<T>,
-  ) {
-    val isCurrent = synchronized(_lock) {
-      (_task?.job === syncJob).also { if (it) _task = null }
-    }
-    if (isCurrent) {
-      deferred.complete(result)
+      SyncTask(job = job, deferred = deferred)
     }
   }
 
@@ -144,6 +131,20 @@ private class SyncerImpl<T>(
         currentCoroutineContext().ensureActive()
       }
       Result.failure(e)
+    }
+  }
+
+  private fun completeIfCurrent(
+    syncJob: Job,
+    deferred: CompletableDeferred<Result<T>>,
+    result: Result<T>,
+  ) {
+    synchronized(_lock) {
+      (_task?.job === syncJob).also { if (it) _task = null }
+    }.also { isCurrent ->
+      if (isCurrent) {
+        deferred.complete(result)
+      }
     }
   }
 
