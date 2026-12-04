@@ -44,7 +44,7 @@ interface FLoader {
    * 在[NonCancellable]中调用时只是不会被调用方取消，仍会被[cancel]或[cancelAndJoin]取消，或被新的[load]替换。
    * 多个 Loader 嵌套使用时，[ManualCancellationException]和[ReplacedCancellationException]也可能来自外层或内层的 Loader，不代表当前 Loader 被取消。
    *
-   * [onLoad]内不能调用同一个 Loader 的[load]、[tryLoad]或[cancelAndJoin]（[cancel]除外），
+   * [onLoad]内不能调用同一个 Loader 的[load]、[tryLoad]或[cancelAndJoin]，
    * 否则抛出[IllegalStateException]，不捕获的话会包装为[Result.failure]。
    * 嵌套检测依赖协程上下文，通过[runBlocking]、新线程或新的根协程作用域调用时检测不到，可能死锁。
    * 在[onLoad]内启动的协程如果继承了上下文但换成独立`Job`，加载结束后调用[load]、[tryLoad]或[cancelAndJoin]仍会抛出[IllegalStateException]。

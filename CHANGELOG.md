@@ -12,7 +12,7 @@
 
 ### 📝 Documentation
 
-- **补充 `FLoader` 与 `FSyncer` 的取消说明**：明确 `FLoader.load` / `tryLoad` 在调用方已取消时直接抛出调用方的取消原因（不执行回调、不取消运行中的加载、繁忙时也不抛出 `BusyCancellationException`），以及加载或同步任务被取消时即使回调正常返回仍会抛出取消异常。
+- **补充 `FLoader` 与 `FSyncer` 的取消说明**：明确 `FLoader.load` / `tryLoad` 在调用方已取消时直接抛出调用方的取消原因（不执行回调、不取消运行中的加载、繁忙时也不抛出 `BusyCancellationException`），以及加载被取消或同步任务被 `cancel()` 取消时，即使回调正常返回仍会抛出取消异常。
 
 ### Migration
 

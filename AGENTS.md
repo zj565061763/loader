@@ -37,7 +37,7 @@
 - `FLoader.kt`：公开的 `FLoader` 接口、工厂函数 `FLoader()` 和 `safeRunCatching`，具体实现是私有的 `LoaderImpl`
 - `FMutator.kt`：内部并发协调器，负责串行执行、取消旧任务以及忙状态判断，不属于公开 API
 - `FMutex.kt`：公开的互斥封装，在普通 `Mutex` 基础上增加同一实例的嵌套调用检测
-- `FSyncer.kt`：公开的 `FSyncer` 接口和工厂函数 `FSyncer()`，具体实现是私有的 `SyncerImpl`
+- `FSyncer.kt`：公开的 `FSyncer<out T>` 协变接口和工厂函数 `FSyncer()`，具体实现是私有的 `SyncerImpl`
 
 公开面应保持精简。修改 `FLoader`、`FLoader()`、`FLoader.ManualCancellationException`、`FLoader.ReplacedCancellationException`、`FLoader.BusyCancellationException`、`safeRunCatching`、`FMutex`、`FSyncer`、`FSyncer()` 或 `FSyncer.ManualCancellationException` 时，应按公开 API 兼容性审视改动。
 
@@ -141,6 +141,7 @@
 
 ### `FSyncer`
 
+- `FSyncer<out T>` 支持泛型协变，不能移除 `out` 或在逆变位置使用 `T`，否则属于破坏性 API 变更
 - `sync` 在入口先执行 `_mutex.checkNested()` 和 `ensureActive()`，避免嵌套调用死锁，也避免已取消的调用方启动任务或取消运行中的任务
 - `block` 在独立的 `CoroutineScope(SupervisorJob())` 中通过默认调度器（`Dispatchers.Default`）执行，不继承调用方的协程上下文（经由其他 `FSyncer` 间接调用时无法检测嵌套，公开 KDoc 必须持续说明）；任务一旦发起，所有等待方都取消也不会取消该任务
 - `_task` 在 `_lock` 内维护当前可复用的 `SyncTask`（封装当前执行协程 `job`、共享 `CompletableDeferred<Result<T>>`、等待计数 `waiters` 和取消原因 `cancelCause`）；锁内只创建 `LAZY` 协程并更新状态，`cancel`、`start` 和 `complete` 均在锁外执行
