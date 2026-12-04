@@ -1,6 +1,7 @@
 package com.sd.demo.loader
 
 import com.sd.lib.loader.FLoader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -23,7 +24,6 @@ import java.lang.ref.Reference
 import java.lang.ref.ReferenceQueue
 import java.lang.ref.WeakReference
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.cancellation.CancellationException
 
 @RunWith(Parameterized::class)
 class LoaderReferenceTest(private val useTryLoad: Boolean) {

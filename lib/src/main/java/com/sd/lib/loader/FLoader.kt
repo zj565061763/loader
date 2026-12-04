@@ -1,5 +1,6 @@
 package com.sd.lib.loader
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -7,7 +8,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.runBlocking
-import kotlin.coroutines.cancellation.CancellationException
 
 /** 协调加载任务，支持取消旧任务或在繁忙时拒绝新任务 */
 interface FLoader {

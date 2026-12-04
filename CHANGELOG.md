@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### ⚠️ Breaking Changes
+
+- **`FSyncer` 同步回调改为在 `Dispatchers.Default` 上执行**：此前在主线程上执行，回调内需要访问主线程的代码请用 `withContext(Dispatchers.Main)` 切换。
+
+### ✨ Improvements
+
+- **`FSyncer<out T>` 支持协变**：可将 `FSyncer<Sub>` 赋值给 `FSyncer<Super>`。
+
+### Migration
+
+```kotlin
+// 2.1.1：回调默认在主线程执行
+val syncer = FSyncer {
+  updateMainThreadState()
+}
+
+// Unreleased：回调默认在 Dispatchers.Default 执行，需访问主线程时显式切换
+val syncer = FSyncer {
+  withContext(Dispatchers.Main) {
+    updateMainThreadState()
+  }
+}
+```
+
 ## 2.1.1
 
 ### ✨ Improvements

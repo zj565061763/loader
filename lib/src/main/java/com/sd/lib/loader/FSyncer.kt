@@ -1,7 +1,7 @@
 package com.sd.lib.loader
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -12,10 +12,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlin.coroutines.cancellation.CancellationException
 
 /** 协调多个协程共享同一次同步结果 */
-interface FSyncer<T> {
+interface FSyncer<out T> {
   /**
    * 触发或等待同步完成并返回结果
    *
@@ -30,7 +29,7 @@ interface FSyncer<T> {
    * 在[NonCancellable]中调用时只是不会被调用方取消，仍会被[cancel]取消。
    * 多个[FSyncer]嵌套使用时，[ManualCancellationException]也可能来自外层或内层的[FSyncer]，不代表当前实例被取消。
    *
-   * 同步回调在主线程执行，返回值包装为[Result.success]，普通异常包装为[Result.failure]，[CancellationException]原样抛出；
+   * 同步回调在[Dispatchers.Default]上执行，返回值包装为[Result.success]，普通异常包装为[Result.failure]，[CancellationException]原样抛出；
    * 同步会等回调内用当前协程上下文启动的子协程结束，子协程的普通异常同样包装为[Result.failure]。
    *
    * 同步回调内不能调用同一实例的[sync]（[cancel]除外），否则抛出[IllegalStateException]，不捕获的话会包装为[Result.failure]。
@@ -55,7 +54,7 @@ interface FSyncer<T> {
 /**
  * 创建一个[FSyncer]
  *
- * @param block 在主线程执行的同步回调
+ * @param block 在[Dispatchers.Default]上执行的同步回调
  */
 fun <T> FSyncer(
   block: suspend () -> T,
@@ -133,9 +132,9 @@ private class SyncerImpl<T>(
     return task
   }
 
-  /** 创建惰性启动的同步执行协程，串行在主线程执行[block] */
+  /** 创建惰性启动的同步执行协程，串行在默认调度器上执行[block] */
   private fun createJob(task: SyncTask<T>): Job {
-    return _scope.launch(mainImmediateDispatcher(), start = CoroutineStart.LAZY) {
+    return _scope.launch(start = CoroutineStart.LAZY) {
       val currentJob = coroutineContext[Job]!!
       val result = doSync(task, currentJob) ?: return@launch
       completeTask(task, currentJob, result)
@@ -196,14 +195,5 @@ private class SyncerImpl<T>(
 
     var waiters: Int = 1
     var cancelCause: CancellationException? = null
-  }
-}
-
-private fun mainImmediateDispatcher(): CoroutineDispatcher {
-  val main = Dispatchers.Main
-  return try {
-    main.immediate
-  } catch (_: UnsupportedOperationException) {
-    main
   }
 }
