@@ -25,7 +25,7 @@ interface FSyncer<out T> {
    * 等待期间被取消时同样抛出其取消异常，不影响其他等待中的调用方；
    * 被取消的调用方退出[sync]前仍算在等待，调用[Job.cancel]后未等待结束就调用`sync()`仍可能复用当前任务，需要重新执行时请传`restart = true`。
    * 等待期间同步任务被[cancel]取消时抛出[ManualCancellationException]，同步回调内收到的也是同一类型：
-   * 尚未开始执行时不会执行回调，也无需等待上一次任务结束；已开始执行时在当前同步任务结束后抛出。
+   * 尚未开始执行时不会执行回调，也无需等待上一次任务结束；已开始执行时在当前同步任务结束后抛出，即使同步回调正常返回也一样。
    * 在[NonCancellable]中调用时只是不会被调用方取消，仍会被[cancel]取消。
    * 多个[FSyncer]嵌套使用时，[ManualCancellationException]也可能来自外层或内层的[FSyncer]，不代表当前实例被取消。
    *

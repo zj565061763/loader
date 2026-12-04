@@ -35,7 +35,8 @@ interface FLoader {
    * [onLoad]的返回值包装为[Result.success]，普通异常包装为[Result.failure]，[CancellationException]原样抛出。
    * 加载会等[onLoad]内用当前协程上下文启动的子协程结束，子协程的普通异常同样包装为[Result.failure]。
    *
-   * 加载被取消时抛出取消异常，不返回[Result]，[onLoad]内收到的也是同一类型：
+   * 调用方已取消时直接抛出其取消原因，不会执行[onLoad]，也不会取消正在运行的加载或改变繁忙状态。
+   * 加载被取消时抛出取消异常，不返回[Result]，即使[onLoad]正常返回也一样，[onLoad]内收到的也是同一类型：
    * 被[cancel]或[cancelAndJoin]取消时是[ManualCancellationException]，
    * 被新的[load]替换时是[ReplacedCancellationException]，
    * 被调用方取消时是调用方的取消原因。
@@ -56,7 +57,7 @@ interface FLoader {
   suspend fun <T> load(onLoad: suspend () -> T): Result<T>
 
   /**
-   * 开始加载，但不取消也不等待上一次加载：繁忙时立即抛出[BusyCancellationException]，繁忙的含义见[isBusy]。
+   * 开始加载，但不取消也不等待上一次加载：调用方已取消时直接抛出其取消原因；未取消且繁忙时立即抛出[BusyCancellationException]，繁忙的含义见[isBusy]。
    * 其余行为与[load]相同。
    *
    * [BusyCancellationException]是[CancellationException]的子类，不捕获会取消调用方协程。
