@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.2
 
 ### ⚠️ Breaking Changes
 
@@ -22,7 +22,7 @@ val syncer = FSyncer {
   updateMainThreadState()
 }
 
-// Unreleased：回调默认在 Dispatchers.Default 执行，需访问主线程时显式切换
+// 2.1.2：回调默认在 Dispatchers.Default 执行，需访问主线程时显式切换
 val syncer = FSyncer {
   withContext(Dispatchers.Main) {
     updateMainThreadState()
