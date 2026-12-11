@@ -208,6 +208,80 @@ class SyncerTest {
   }
 
   @Test
+  fun `test missing Main dispatcher failure is not reported twice to uncaught exception handler`() {
+    Dispatchers.resetMain()
+    val uncaught = ConcurrentLinkedQueue<Throwable>()
+    val caughtRef = AtomicReference<Throwable?>()
+
+    val missingMainSyncer = FSyncer { "ok" }
+    val thread = Thread(
+      {
+        val result = runCatching {
+          runBlocking(Dispatchers.Unconfined) {
+            missingMainSyncer.sync()
+          }
+        }
+        caughtRef.set(result.exceptionOrNull())
+      },
+      "missing-main-test-thread",
+    ).also {
+      it.uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, e ->
+        uncaught.add(e)
+      }
+    }
+
+    thread.start()
+    thread.join(5_000)
+    assertFalse(thread.isAlive)
+
+    // 调用方捕获缺少 Main 调度器的异常后，不再额外上报给线程的未捕获异常处理器
+    assertTrue(caughtRef.get() is IllegalStateException)
+    assertTrue("unexpected uncaught exceptions: $uncaught", uncaught.isEmpty())
+
+    // 同一实例的调度器在首次启动抛异常后恢复正常时，后续 sync 也不会残留脏任务
+    val failDispatch = AtomicBoolean(true)
+    val flakyDispatcher = object : MainCoroutineDispatcher() {
+      override val immediate: MainCoroutineDispatcher
+        get() {
+          return this
+        }
+
+      override fun dispatch(context: CoroutineContext, block: Runnable) {
+        if (failDispatch.get()) {
+          throw IllegalStateException("dispatcher unavailable")
+        }
+        block.run()
+      }
+    }
+    val recoverableSyncer = FSyncer(flakyDispatcher) { "recovered" }
+    val flakyCaughtRef = AtomicReference<Throwable?>()
+    val thread2 = Thread(
+      {
+        flakyCaughtRef.set(
+          runCatching {
+            runBlocking(Dispatchers.Unconfined) {
+              recoverableSyncer.sync()
+            }
+          }.exceptionOrNull()
+        )
+      },
+      "flaky-dispatcher-test-thread",
+    ).also {
+      it.uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, e ->
+        uncaught.add(e)
+      }
+    }
+    thread2.start()
+    thread2.join(5_000)
+    assertFalse(thread2.isAlive)
+    assertEquals("dispatcher unavailable", flakyCaughtRef.get()?.message)
+    assertTrue("unexpected uncaught exceptions: $uncaught", uncaught.isEmpty())
+
+    failDispatch.set(false)
+    assertEquals("recovered", runBlocking { recoverableSyncer.sync().getOrThrow() })
+  }
+
+  @Test
   fun `test immediate dispatcher inline start handles sharing restart and cancel`() {
     runTest {
       val immediate = UnconfinedTestDispatcher(testScheduler)

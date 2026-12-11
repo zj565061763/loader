@@ -9,9 +9,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 /** 协调多个协程共享同一次同步结果 */
@@ -139,9 +139,9 @@ private class SyncerImpl<T>(
   /** 创建惰性启动的同步执行协程，串行在[dispatcher]上执行[block] */
   private fun createJob(task: SyncTask<T>): Job {
     @OptIn(DelicateCoroutinesApi::class)
-    return GlobalScope.launch(context = dispatcher, start = CoroutineStart.LAZY) {
+    return GlobalScope.async(context = dispatcher, start = CoroutineStart.LAZY) {
       val currentJob = coroutineContext[Job]!!
-      val result = doSync(task, currentJob) ?: return@launch
+      val result = doSync(task, currentJob) ?: return@async
       completeTask(task, currentJob, result)
     }.also { job ->
       job.invokeOnCompletion { cause ->

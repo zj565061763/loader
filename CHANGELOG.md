@@ -4,7 +4,7 @@
 
 ### ⚠️ Breaking Changes
 
-- **`FSyncer` 默认调度器改为 `Dispatchers.Main.immediate`**：此前默认在 `Dispatchers.Default` 上执行，需要在后台执行的同步回调请显式传入 `Dispatchers.Default` 或 `Dispatchers.IO`。
+- **`FSyncer` 默认调度器改为 `Dispatchers.Main.immediate`**：此前默认在 `Dispatchers.Default` 上执行，需要在后台执行的同步回调请显式传入 `Dispatchers.Default` 或 `Dispatchers.IO`；纯 JVM 单元测试可通过 `Dispatchers.setMain(...)` 或显式传入调度器运行。
 
 ### ✨ Improvements
 
@@ -18,7 +18,7 @@ val syncer = FSyncer {
   computeInBackground()
 }
 
-// Unreleased：回调默认在 Dispatchers.Main.immediate 执行，后台同步显式指定调度器
+// Unreleased：回调默认在 Dispatchers.Main.immediate 执行，后台同步或纯 JVM 测试可显式指定调度器（纯 JVM 测试也可调用 Dispatchers.setMain）
 val syncer = FSyncer(Dispatchers.Default) {
   computeInBackground()
 }
