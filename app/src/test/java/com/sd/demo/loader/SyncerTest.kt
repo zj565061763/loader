@@ -77,7 +77,7 @@ class SyncerTest {
   private class PayloadException(val payload: Any) : RuntimeException("payload error")
 
   @Test
-  fun `test sync executes block on Main immediate dispatcher by default`() {
+  fun `test sync executes block on Main dispatcher by default`() {
     Dispatchers.resetMain()
     val mainThreadRef = AtomicReference<Thread>()
     val mainExecutor = Executors.newSingleThreadExecutor { r ->
@@ -94,6 +94,7 @@ class SyncerTest {
 
     val events = ConcurrentLinkedQueue<String>()
     var blockThread: Thread? = null
+    val blockEntered = CompletableDeferred<Unit>()
     val gate = CompletableDeferred<Unit>()
     var shouldSuspend = false
     // 在 Dispatchers.setMain 之前创建实例，验证后续 setMain 与切换 Main 调度器均能生效
@@ -101,6 +102,7 @@ class SyncerTest {
       blockThread = Thread.currentThread()
       events.add("enter-block")
       if (shouldSuspend) {
+        blockEntered.complete(Unit)
         gate.await()
       }
       "ok"
@@ -109,6 +111,7 @@ class SyncerTest {
       Thread.currentThread()
     }
 
+    val mainDispatchCount = AtomicInteger(0)
     val immediateDispatchCount = AtomicInteger(0)
     val immediateDispatcher = object : MainCoroutineDispatcher() {
       override val immediate: MainCoroutineDispatcher
@@ -132,18 +135,15 @@ class SyncerTest {
         }
 
       override fun dispatch(context: CoroutineContext, block: Runnable) {
-        throw AssertionError("Dispatchers.Main should not be used directly")
+        mainDispatchCount.incrementAndGet()
+        mainExecutor.execute(block)
       }
     }
-    val secondImmediateDispatcher = object : MainCoroutineDispatcher() {
+    val secondMainDispatcher = object : MainCoroutineDispatcher() {
       override val immediate: MainCoroutineDispatcher
         get() {
-          return this
+          throw AssertionError("Dispatchers.Main.immediate should not be used")
         }
-
-      override fun isDispatchNeeded(context: CoroutineContext): Boolean {
-        return Thread.currentThread() !== secondMainThreadRef.get()
-      }
 
       override fun dispatch(context: CoroutineContext, block: Runnable) {
         secondMainExecutor.execute(block)
@@ -156,38 +156,44 @@ class SyncerTest {
       mainExecutor.submit {}.get(5, TimeUnit.SECONDS)
       secondMainExecutor.submit {}.get(5, TimeUnit.SECONDS)
 
-      // 非主线程调用时，通过 Dispatchers.Main.immediate 分发到主线程执行
+      // 非主线程调用时，通过 Dispatchers.Main 分发到主线程执行，不使用 Main.immediate
       val crossThreadResult = runBlocking(callerExecutor.asCoroutineDispatcher()) {
         syncer.sync()
       }
       assertEquals("ok", crossThreadResult.getOrThrow())
       assertSame(mainThreadRef.get(), blockThread)
       assertFalse(blockThread === callerThreadRef.get())
-      assertEquals(1, immediateDispatchCount.get())
+      assertEquals(1, mainDispatchCount.get())
+      assertEquals(0, immediateDispatchCount.get())
 
       val explicitNullThread = runBlocking(callerExecutor.asCoroutineDispatcher()) {
         explicitNullSyncer.sync().getOrThrow()
       }
       assertSame(mainThreadRef.get(), explicitNullThread)
 
-      // 已在主线程调用时，当前帧内联进入 block 直到首个挂起点，不触发额外 dispatch
+      // 已在主线程（如 Main.immediate）调用时，仍投递到主线程队列而不内联重入当前调用栈
       events.clear()
       shouldSuspend = true
       runBlocking(immediateDispatcher) {
-        val dispatchesBefore = immediateDispatchCount.get()
+        val mainDispatchesBefore = mainDispatchCount.get()
+        val immediateDispatchesBefore = immediateDispatchCount.get()
         val deferred = async(start = CoroutineStart.UNDISPATCHED) {
           syncer.sync()
         }
         events.add("after-start")
-        assertEquals(dispatchesBefore, immediateDispatchCount.get())
-        assertEquals(listOf("enter-block", "after-start"), events.toList())
+        assertEquals(mainDispatchesBefore + 1, mainDispatchCount.get())
+        assertEquals(immediateDispatchesBefore, immediateDispatchCount.get())
+        assertEquals(listOf("after-start"), events.toList())
+
+        blockEntered.await()
+        assertEquals(listOf("after-start", "enter-block"), events.toList())
         gate.complete(Unit)
         assertEquals("ok", deferred.await().getOrThrow())
       }
 
-      // 切换 Main 调度器后，已创建的默认实例跟随新的 Main.immediate 执行
+      // 切换 Main 调度器后，已创建的默认实例跟随新的 Dispatchers.Main 执行
       shouldSuspend = false
-      Dispatchers.setMain(secondImmediateDispatcher)
+      Dispatchers.setMain(secondMainDispatcher)
       val switchedResult = runBlocking(callerExecutor.asCoroutineDispatcher()) {
         syncer.sync()
       }

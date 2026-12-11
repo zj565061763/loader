@@ -22,7 +22,7 @@ interface FSyncer<out T> {
    * 已有协程等待时，[restart]为 false 直接共享当前任务的结果，为 true 则取消当前任务并等它结束后重新执行，已在等待的协程继续等待新结果。
    * 同步任务一旦发起，即使所有等待方都取消也会继续执行。
    *
-   * 同步回调在指定调度器（默认`Dispatchers.Main.immediate`）上执行，返回值包装为[Result.success]，普通异常包装为[Result.failure]，[CancellationException]原样抛出。
+   * 同步回调在指定调度器（默认[Dispatchers.Main]）上执行，返回值包装为[Result.success]，普通异常包装为[Result.failure]，[CancellationException]原样抛出。
    * 同步会等回调内用当前协程上下文启动的子协程结束，子协程的普通异常同样包装为[Result.failure]。
    *
    * 调用方已取消时直接抛出其取消原因，不触发或重启同步；被取消的调用方退出[sync]前仍计入等待，未等其结束就调用`sync()`可能复用当前任务。
@@ -49,7 +49,7 @@ interface FSyncer<out T> {
 /**
  * 创建一个[FSyncer]
  *
- * @param dispatcher 执行[block]的调度器，为 null 时使用`Dispatchers.Main.immediate`
+ * @param dispatcher 执行[block]的调度器，为 null 时使用[Dispatchers.Main]
  * @param block 同步回调
  */
 fun <T> FSyncer(
@@ -136,7 +136,7 @@ private class SyncerImpl<T>(
 
   /** 在目标调度器上创建惰性启动的执行协程 */
   private fun createJob(task: SyncTask<T>): Job {
-    val targetDispatcher = dispatcher ?: Dispatchers.Main.immediate
+    val targetDispatcher = dispatcher ?: Dispatchers.Main
     @OptIn(DelicateCoroutinesApi::class)
     return GlobalScope.async(context = targetDispatcher, start = CoroutineStart.LAZY) {
       val currentJob = coroutineContext[Job]!!
