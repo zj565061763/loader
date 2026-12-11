@@ -8,7 +8,6 @@ import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -19,32 +18,27 @@ interface FSyncer<out T> {
   /**
    * 触发或等待同步完成并返回结果
    *
-   * 当前没有协程在等待时触发同步任务，若上一次任务尚未结束则先取消它并等待结束后重新执行；
-   * 已有协程在等待时，[restart]为 false 则直接复用当前任务的结果，为 true 则取消当前任务并等待结束后重新执行，已在等待的协程不会被取消，继续等待重新执行的结果。
-   * 同步任务一旦发起，即使所有调用方都取消也会继续执行。
-   * 调用方已取消时直接抛出其取消异常，不会触发同步或取消运行中的任务；
-   * 等待期间被取消时同样抛出其取消异常，不影响其他等待中的调用方；
-   * 被取消的调用方退出[sync]前仍算在等待，调用[Job.cancel]后未等待结束就调用`sync()`仍可能复用当前任务，需要重新执行时请传`restart = true`。
-   * 等待期间同步任务被[cancel]取消时抛出[ManualCancellationException]，同步回调内收到的也是同一类型：
-   * 尚未开始执行时不会执行回调，也无需等待上一次任务结束；已开始执行时在当前同步任务结束后抛出，即使同步回调正常返回也一样。
-   * 在[NonCancellable]中调用时只是不会被调用方取消，仍会被[cancel]取消。
-   * 多个[FSyncer]嵌套使用时，[ManualCancellationException]也可能来自外层或内层的[FSyncer]，不代表当前实例被取消。
+   * 无协程等待时触发同步（上次任务未结束则先取消并等它结束）；
+   * 已有协程等待时，[restart]为 false 直接共享当前任务的结果，为 true 则取消当前任务并等它结束后重新执行，已在等待的协程继续等待新结果。
+   * 同步任务一旦发起，即使所有等待方都取消也会继续执行。
    *
-   * 同步回调在指定的调度器（默认为`Dispatchers.Main.immediate`）上执行，返回值包装为[Result.success]，普通异常包装为[Result.failure]，[CancellationException]原样抛出；
+   * 同步回调在指定调度器（默认`Dispatchers.Main.immediate`）上执行，返回值包装为[Result.success]，普通异常包装为[Result.failure]，[CancellationException]原样抛出。
    * 同步会等回调内用当前协程上下文启动的子协程结束，子协程的普通异常同样包装为[Result.failure]。
    *
-   * 同步回调内不能调用同一实例的[sync]，否则抛出[IllegalStateException]，不捕获的话会包装为[Result.failure]。
-   * 嵌套检测依赖协程上下文，而同步回调不继承调用方的上下文，通过[runBlocking]、新线程、新的根协程作用域或经由其他[FSyncer]间接调用时检测不到，可能死锁。
-   * 在同步回调内启动的协程如果继承了上下文但换成独立`Job`，同步结束后调用[sync]仍会抛出[IllegalStateException]。
+   * 调用方已取消时直接抛出其取消原因，不触发或重启同步；被取消的调用方退出[sync]前仍计入等待，未等其结束就调用`sync()`可能复用当前任务。
+   * 任务被[cancel]取消时抛出[ManualCancellationException]：回调未开始时不执行回调，也不等上次任务结束；回调已开始时等其结束后抛出，即使正常返回也一样。
    *
-   * @param restart 为 true 时取消正在执行的同步任务并重新执行，已在等待的协程继续等待新结果
+   * 回调内不能调用同一实例的[sync]，否则抛出[IllegalStateException]。
+   * 嵌套检测依赖协程上下文，而回调不继承调用方上下文，通过[runBlocking]、新线程、新的根协程作用域或经由其他[FSyncer]间接调用时检测不到，可能死锁；
+   * 回调内启动的协程若继承了上下文但换成独立`Job`，同步结束后调用[sync]仍会抛出[IllegalStateException]。
+   *
+   * @param restart 是否取消当前任务并重新执行
    */
   suspend fun sync(restart: Boolean = false): Result<T>
 
   /**
-   * 取消调用时已发起的同步任务，不等待取消完成，之后发起的[sync]不受影响。
-   * 返回时同步任务可能尚未结束，之后发起的[sync]会等待其结束后再执行。
-   * 在同步回调内调用不会抛出[IllegalStateException]，但会一并取消已在等待的新[sync]。
+   * 取消调用时已发起的同步任务，不等待取消完成，之后发起的[sync]不受影响（若上次任务尚未结束仍会等其结束后再执行）。
+   * 在同步回调内调用不会抛出[IllegalStateException]，会取消当前同步任务和排队等待重新执行的任务。
    */
   fun cancel()
 
@@ -140,7 +134,7 @@ private class SyncerImpl<T>(
     return task
   }
 
-  /** 创建惰性启动的同步执行协程，串行在目标调度器上执行[block] */
+  /** 在目标调度器上创建惰性启动的执行协程 */
   private fun createJob(task: SyncTask<T>): Job {
     val targetDispatcher = dispatcher ?: Dispatchers.Main.immediate
     @OptIn(DelicateCoroutinesApi::class)
@@ -183,7 +177,7 @@ private class SyncerImpl<T>(
     }
   }
 
-  /** 仍是[task]的当前执行协程时，按需清空[_task]、优先采用已记录的[SyncTask.cancelCause]并在锁外完成[SyncTask.deferred] */
+  /** 仍是[task]的当前协程时，清理[_task]并完成[SyncTask.deferred] */
   private fun completeTask(
     task: SyncTask<T>,
     job: Job,
