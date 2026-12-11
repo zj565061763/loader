@@ -207,21 +207,19 @@ class SyncerTest {
     }
   }
 
-  @Test
+  @Test(timeout = 10_000)
   fun `test missing Main dispatcher failure is not reported twice to uncaught exception handler`() {
     Dispatchers.resetMain()
     val uncaught = ConcurrentLinkedQueue<Throwable>()
-    val caughtRef = AtomicReference<Throwable?>()
+    val resultRef = AtomicReference<Result<String>?>()
 
     val missingMainSyncer = FSyncer { "ok" }
     val thread = Thread(
       {
-        val result = runCatching {
-          runBlocking(Dispatchers.Unconfined) {
-            missingMainSyncer.sync()
-          }
+        val result = runBlocking(Dispatchers.Unconfined) {
+          missingMainSyncer.sync()
         }
-        caughtRef.set(result.exceptionOrNull())
+        resultRef.set(result)
       },
       "missing-main-test-thread",
     ).also {
@@ -234,12 +232,16 @@ class SyncerTest {
     thread.join(5_000)
     assertFalse(thread.isAlive)
 
-    // 调用方捕获缺少 Main 调度器的异常后，不再额外上报给线程的未捕获异常处理器
-    assertTrue(caughtRef.get() is IllegalStateException)
+    // 缺少 Main 调度器时包装为 Result.failure 返回，且不上报给线程的未捕获异常处理器
+    assertTrue(resultRef.get()?.exceptionOrNull() is IllegalStateException)
     assertTrue("unexpected uncaught exceptions: $uncaught", uncaught.isEmpty())
 
-    // 同一实例的调度器在首次启动抛异常后恢复正常时，后续 sync 也不会残留脏任务
-    val failDispatch = AtomicBoolean(true)
+    // 调度器启动新协程抛异常（含已有等待方时 restart = true）后，所有等待方均收到 Result.failure、waiters 归零，恢复后可正常同步
+    val failNextStart = AtomicBoolean(true)
+    val gate = CompletableDeferred<Unit>()
+    val entered = CompletableDeferred<Unit>()
+    val runningBlockJob = AtomicReference<Job?>()
+    var shouldSuspend = false
     val flakyDispatcher = object : MainCoroutineDispatcher() {
       override val immediate: MainCoroutineDispatcher
         get() {
@@ -247,22 +249,28 @@ class SyncerTest {
         }
 
       override fun dispatch(context: CoroutineContext, block: Runnable) {
-        if (failDispatch.get()) {
+        // 已进入 block 的旧协程取消恢复正常放行以释放互斥锁，新启动的协程模拟分发异常
+        if (context[Job] !== runningBlockJob.get() && failNextStart.compareAndSet(true, false)) {
           throw IllegalStateException("dispatcher unavailable")
         }
-        block.run()
+        Dispatchers.Default.dispatch(context, block)
       }
     }
-    val recoverableSyncer = FSyncer(flakyDispatcher) { "recovered" }
-    val flakyCaughtRef = AtomicReference<Throwable?>()
+    val recoverableSyncer = FSyncer(flakyDispatcher) {
+      runningBlockJob.set(currentCoroutineContext()[Job])
+      if (shouldSuspend) {
+        entered.complete(Unit)
+        gate.await()
+      }
+      "recovered"
+    }
+    val flakyResultRef = AtomicReference<Result<String>?>()
     val thread2 = Thread(
       {
-        flakyCaughtRef.set(
-          runCatching {
-            runBlocking(Dispatchers.Unconfined) {
-              recoverableSyncer.sync()
-            }
-          }.exceptionOrNull()
+        flakyResultRef.set(
+          runBlocking(Dispatchers.Unconfined) {
+            recoverableSyncer.sync()
+          }
         )
       },
       "flaky-dispatcher-test-thread",
@@ -274,10 +282,29 @@ class SyncerTest {
     thread2.start()
     thread2.join(5_000)
     assertFalse(thread2.isAlive)
-    assertEquals("dispatcher unavailable", flakyCaughtRef.get()?.message)
+    assertEquals("dispatcher unavailable", flakyResultRef.get()?.exceptionOrNull()?.message)
     assertTrue("unexpected uncaught exceptions: $uncaught", uncaught.isEmpty())
 
-    failDispatch.set(false)
+    // 已有等待方挂起时 restart = true 遇到新协程启动失败：两个等待方均返回 Result.failure 且 waiters 递减归零
+    shouldSuspend = true
+    runBlocking(Dispatchers.Default) {
+      val waiter1 = async { recoverableSyncer.sync() }
+      entered.await()
+      val activeTask = checkNotNull(recoverableSyncer.readField("_task"))
+      assertEquals(1, activeTask.readField("waiters"))
+
+      failNextStart.set(true)
+      val waiter2Result = recoverableSyncer.sync(restart = true)
+      val waiter1Result = waiter1.await()
+
+      assertEquals("dispatcher unavailable", waiter1Result.exceptionOrNull()?.message)
+      assertEquals("dispatcher unavailable", waiter2Result.exceptionOrNull()?.message)
+      assertEquals(0, activeTask.readField("waiters"))
+      assertNull(recoverableSyncer.readField("_task"))
+    }
+    assertTrue("unexpected uncaught exceptions: $uncaught", uncaught.isEmpty())
+
+    shouldSuspend = false
     assertEquals("recovered", runBlocking { recoverableSyncer.sync().getOrThrow() })
   }
 

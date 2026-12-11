@@ -132,7 +132,11 @@ private class SyncerImpl<T>(
       }
     }
     prevJob?.cancel()
-    newJob.start()
+    try {
+      newJob.start()
+    } catch (e: Throwable) {
+      completeTask(task, newJob, Result.failure(e))
+    }
     return task
   }
 
