@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.5
 
 ### ⚠️ Breaking Changes
 
@@ -19,7 +19,7 @@ val syncer = FSyncer {
   computeInBackground()
 }
 
-// Unreleased：回调默认在 Dispatchers.Main.immediate 执行，后台同步或纯 JVM 测试可显式指定调度器（纯 JVM 测试也可调用 Dispatchers.setMain）
+// 2.1.5：回调默认在 Dispatchers.Main.immediate 执行，后台同步或纯 JVM 测试可显式指定调度器（纯 JVM 测试也可调用 Dispatchers.setMain）
 val syncer = FSyncer(Dispatchers.Default) {
   computeInBackground()
 }
