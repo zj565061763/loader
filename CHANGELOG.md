@@ -5,6 +5,7 @@
 ### ⚠️ Breaking Changes
 
 - **`FSyncer` 默认调度器改为 `Dispatchers.Main.immediate`**：此前默认在 `Dispatchers.Default` 上执行，需要在后台执行的同步回调请显式传入 `Dispatchers.Default` 或 `Dispatchers.IO`；纯 JVM 单元测试可通过 `Dispatchers.setMain(...)` 或显式传入调度器运行。
+- **`FSyncer()` 与旧版二进制不兼容**：新增可选参数 `dispatcher` 后，按旧版编译的调用方需重新编译，否则运行时会抛出 `NoSuchMethodError`。
 
 ### ✨ Improvements
 
