@@ -2,12 +2,13 @@ package com.sd.lib.loader
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -29,7 +30,7 @@ interface FSyncer<out T> {
    * 在[NonCancellable]中调用时只是不会被调用方取消，仍会被[cancel]取消。
    * 多个[FSyncer]嵌套使用时，[ManualCancellationException]也可能来自外层或内层的[FSyncer]，不代表当前实例被取消。
    *
-   * 同步回调在[Dispatchers.Default]上执行，返回值包装为[Result.success]，普通异常包装为[Result.failure]，[CancellationException]原样抛出；
+   * 同步回调在创建实例时指定的调度器上执行，返回值包装为[Result.success]，普通异常包装为[Result.failure]，[CancellationException]原样抛出；
    * 同步会等回调内用当前协程上下文启动的子协程结束，子协程的普通异常同样包装为[Result.failure]。
    *
    * 同步回调内不能调用同一实例的[sync]，否则抛出[IllegalStateException]，不捕获的话会包装为[Result.failure]。
@@ -54,20 +55,23 @@ interface FSyncer<out T> {
 /**
  * 创建一个[FSyncer]
  *
- * @param block 在[Dispatchers.Default]上执行的同步回调
+ * @param dispatcher 执行[block]的调度器，默认为`Dispatchers.Main.immediate`
+ * @param block 在[dispatcher]上执行的同步回调
  */
 fun <T> FSyncer(
+  dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
   block: suspend () -> T,
 ): FSyncer<T> {
-  return SyncerImpl(block)
+  return SyncerImpl(dispatcher, block)
 }
 
 //-------------------- impl --------------------
 
 private class SyncerImpl<T>(
+  private val dispatcher: CoroutineDispatcher,
   private val block: suspend () -> T,
 ) : FSyncer<T> {
-  private val _scope = CoroutineScope(SupervisorJob())
+
   private val _mutex = FMutex()
 
   /** 保护[_task]及其内部状态，锁内不能挂起或执行外部回调 */
@@ -132,9 +136,10 @@ private class SyncerImpl<T>(
     return task
   }
 
-  /** 创建惰性启动的同步执行协程，串行在默认调度器上执行[block] */
+  /** 创建惰性启动的同步执行协程，串行在[dispatcher]上执行[block] */
   private fun createJob(task: SyncTask<T>): Job {
-    return _scope.launch(start = CoroutineStart.LAZY) {
+    @OptIn(DelicateCoroutinesApi::class)
+    return GlobalScope.launch(context = dispatcher, start = CoroutineStart.LAZY) {
       val currentJob = coroutineContext[Job]!!
       val result = doSync(task, currentJob) ?: return@launch
       completeTask(task, currentJob, result)

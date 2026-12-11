@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### ⚠️ Breaking Changes
+
+- **`FSyncer` 默认调度器改为 `Dispatchers.Main.immediate`**：此前默认在 `Dispatchers.Default` 上执行，需要在后台执行的同步回调请显式传入 `Dispatchers.Default` 或 `Dispatchers.IO`。
+
+### ✨ Improvements
+
+- **`FSyncer()` 支持指定 `dispatcher`**：可通过 `FSyncer(dispatcher) { ... }` 自定义同步回调的执行调度器。
+
+### Migration
+
+```kotlin
+// 2.1.2：回调默认在 Dispatchers.Default 执行
+val syncer = FSyncer {
+  computeInBackground()
+}
+
+// Unreleased：回调默认在 Dispatchers.Main.immediate 执行，后台同步显式指定调度器
+val syncer = FSyncer(Dispatchers.Default) {
+  computeInBackground()
+}
+```
+
 ## 2.1.2
 
 ### ⚠️ Breaking Changes
