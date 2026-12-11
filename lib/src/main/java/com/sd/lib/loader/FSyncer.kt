@@ -30,7 +30,7 @@ interface FSyncer<out T> {
    * 在[NonCancellable]中调用时只是不会被调用方取消，仍会被[cancel]取消。
    * 多个[FSyncer]嵌套使用时，[ManualCancellationException]也可能来自外层或内层的[FSyncer]，不代表当前实例被取消。
    *
-   * 同步回调在创建实例时指定的调度器上执行，返回值包装为[Result.success]，普通异常包装为[Result.failure]，[CancellationException]原样抛出；
+   * 同步回调在指定的调度器（默认为`Dispatchers.Main.immediate`）上执行，返回值包装为[Result.success]，普通异常包装为[Result.failure]，[CancellationException]原样抛出；
    * 同步会等回调内用当前协程上下文启动的子协程结束，子协程的普通异常同样包装为[Result.failure]。
    *
    * 同步回调内不能调用同一实例的[sync]，否则抛出[IllegalStateException]，不捕获的话会包装为[Result.failure]。
@@ -55,11 +55,11 @@ interface FSyncer<out T> {
 /**
  * 创建一个[FSyncer]
  *
- * @param dispatcher 执行[block]的调度器，默认为`Dispatchers.Main.immediate`
- * @param block 在[dispatcher]上执行的同步回调
+ * @param dispatcher 执行[block]的调度器，为 null 时使用`Dispatchers.Main.immediate`
+ * @param block 同步回调
  */
 fun <T> FSyncer(
-  dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+  dispatcher: CoroutineDispatcher? = null,
   block: suspend () -> T,
 ): FSyncer<T> {
   return SyncerImpl(dispatcher, block)
@@ -68,7 +68,7 @@ fun <T> FSyncer(
 //-------------------- impl --------------------
 
 private class SyncerImpl<T>(
-  private val dispatcher: CoroutineDispatcher,
+  private val dispatcher: CoroutineDispatcher?,
   private val block: suspend () -> T,
 ) : FSyncer<T> {
 
@@ -140,10 +140,11 @@ private class SyncerImpl<T>(
     return task
   }
 
-  /** 创建惰性启动的同步执行协程，串行在[dispatcher]上执行[block] */
+  /** 创建惰性启动的同步执行协程，串行在目标调度器上执行[block] */
   private fun createJob(task: SyncTask<T>): Job {
+    val targetDispatcher = dispatcher ?: Dispatchers.Main.immediate
     @OptIn(DelicateCoroutinesApi::class)
-    return GlobalScope.async(context = dispatcher, start = CoroutineStart.LAZY) {
+    return GlobalScope.async(context = targetDispatcher, start = CoroutineStart.LAZY) {
       val currentJob = coroutineContext[Job]!!
       val result = doSync(task, currentJob) ?: return@async
       completeTask(task, currentJob, result)
