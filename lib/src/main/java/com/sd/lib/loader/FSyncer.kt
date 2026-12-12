@@ -12,8 +12,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
 
 /** 协调多个协程共享同一次同步结果 */
 interface FSyncer<out T> {
@@ -45,7 +43,7 @@ interface FSyncer<out T> {
   fun cancel()
 
   /**
-   * 取消调用时已发起的同步任务，并等待其结束（尚未开始执行就被替换的任务不在等待范围内），无正在执行的任务时立即返回，不传播同步任务的异常或取消原因；之后发起的[sync]不受影响，也不在等待范围内。
+   * 取消调用时已发起的同步任务，并等待其结束（尚未开始执行就被替换的任务不在等待范围内），无尚未结束的同步任务时立即返回，不传播同步任务的异常或取消原因；之后发起的[sync]不受影响，也不在等待范围内。
    * 调用方已取消时仍会发起取消，但不保证等待完成；等待期间调用方被取消时直接抛出调用方的取消原因，已发起的取消继续生效。
    * 不能在同步回调内调用，否则抛出[IllegalStateException]，嵌套检测规则同[sync]。
    */
@@ -106,8 +104,8 @@ private class SyncerImpl<T>(
     val (job, runningJob) = cancelJobs()
 
     // 逐个等待，等 runningJob 时不能再引用 job，否则它结束后仍被持有
-    job?.awaitCompletion()
-    runningJob?.awaitCompletion()
+    job?.join()
+    runningJob?.join()
   }
 
   /** 解绑并取消当前同步任务，返回调用时需等待完成的最新协程与运行中协程 */
@@ -241,16 +239,5 @@ private class SyncerImpl<T>(
     var job: Job? = null
     var waiters: Int = 1
     var cancelCause: CancellationException? = null
-  }
-}
-
-private suspend fun Job.awaitCompletion() {
-  if (isCompleted) {
-    currentCoroutineContext().ensureActive()
-    return
-  }
-  return suspendCancellableCoroutine { cont ->
-    val handle = invokeOnCompletion { cont.resume(Unit) }
-    cont.invokeOnCancellation { handle.dispose() }
   }
 }
