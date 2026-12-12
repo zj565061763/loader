@@ -28,11 +28,11 @@ interface FSyncer<out T> {
    * 同步会等回调内用当前协程上下文启动的子协程结束，子协程的普通异常同样包装为[Result.failure]。
    *
    * 调用方已取消时直接抛出其取消原因，不触发或重启同步；被取消的调用方退出[sync]前仍计入等待，未等其结束就调用`sync()`可能复用当前任务。
-   * 任务被[cancel]取消时抛出[ManualCancellationException]：回调未开始时不执行回调，也不等上次任务结束；回调已开始时等其结束后抛出，即使正常返回也一样。
+   * 任务被[cancel]或[cancelAndJoin]取消时抛出[ManualCancellationException]：回调未开始时不执行回调，也不等上次任务结束；回调已开始时等其结束后抛出，即使正常返回也一样。
    *
-   * 回调内不能调用同一实例的[sync]或[join]，否则抛出[IllegalStateException]。
+   * 回调内不能调用同一实例的[sync]或[cancelAndJoin]，否则抛出[IllegalStateException]。
    * 嵌套检测依赖协程上下文，而回调不继承调用方上下文，通过[runBlocking]、新线程、新的根协程作用域或经由其他[FSyncer]间接调用时检测不到，可能死锁；
-   * 回调内启动的协程若继承了上下文但换成独立`Job`，同步结束后调用[sync]或[join]仍会抛出[IllegalStateException]。
+   * 回调内启动的协程若继承了上下文但换成独立`Job`，同步结束后调用[sync]或[cancelAndJoin]仍会抛出[IllegalStateException]。
    *
    * @param restart 是否取消当前任务并重新执行
    */
@@ -45,13 +45,13 @@ interface FSyncer<out T> {
   fun cancel()
 
   /**
-   * 等待调用时已发起的同步任务结束（尚未开始执行就被替换的任务不在等待范围内），无正在执行的任务时立即返回，不触发同步，也不传播同步任务的异常或取消原因；之后发起或重新执行的同步不在等待范围内。
-   * 调用方已取消或等待期间被取消时直接抛出调用方的取消原因，不影响同步任务。
+   * 取消调用时已发起的同步任务，并等待其结束（尚未开始执行就被替换的任务不在等待范围内），无正在执行的任务时立即返回，不传播同步任务的异常或取消原因；之后发起的[sync]不受影响，也不在等待范围内。
+   * 调用方已取消时仍会发起取消，但不保证等待完成；等待期间调用方被取消时直接抛出调用方的取消原因，已发起的取消继续生效。
    * 不能在同步回调内调用，否则抛出[IllegalStateException]，嵌套检测规则同[sync]。
    */
-  suspend fun join()
+  suspend fun cancelAndJoin()
 
-  /** 同步任务被[cancel]取消时抛出的取消异常 */
+  /** 同步任务被[cancel]或[cancelAndJoin]取消时抛出的取消异常 */
   class ManualCancellationException : CancellationException("Cancelled manually")
 }
 
@@ -98,28 +98,34 @@ private class SyncerImpl<T>(
   }
 
   override fun cancel() {
-    synchronized(_lock) {
-      val task = _task ?: return
-      _task = null
-      val cause = FSyncer.ManualCancellationException()
-      task.cancelCause = cause
-      task.job to cause
-    }.also { (job, cause) ->
-      job.cancel(cause)
-    }
+    cancelJobs()
   }
 
-  override suspend fun join() {
+  override suspend fun cancelAndJoin() {
     _mutex.checkNested()
-    currentCoroutineContext().ensureActive()
-
-    val (job, runningJob) = synchronized(_lock) {
-      _job to _runningJob.takeIf { it !== _job }
-    }
+    val (job, runningJob) = cancelJobs()
 
     // 逐个等待，等 runningJob 时不能再引用 job，否则它结束后仍被持有
     job?.awaitCompletion()
     runningJob?.awaitCompletion()
+  }
+
+  /** 解绑并取消当前同步任务，返回调用时需等待完成的最新协程与运行中协程 */
+  private fun cancelJobs(): Pair<Job?, Job?> {
+    var taskJob: Job? = null
+    var cause: CancellationException? = null
+    val jobs = synchronized(_lock) {
+      _task?.also { task ->
+        _task = null
+        taskJob = task.job
+        cause = FSyncer.ManualCancellationException().also { task.cancelCause = it }
+      }
+      _job to _runningJob.takeIf { it !== _job }
+    }
+    taskJob?.cancel(cause)
+    jobs.first?.takeIf { it !== taskJob && !it.isCancelled }?.cancel(FSyncer.ManualCancellationException())
+    jobs.second?.cancel()
+    return jobs
   }
 
   /** 已有等待方且不重启时复用当前任务，否则取消旧执行协程并启动新协程 */
