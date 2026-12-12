@@ -190,20 +190,21 @@ private class SyncerImpl<T>(
   ): Result<T>? {
     return try {
       _mutex.withLock {
-        val isCurrent = synchronized(_lock) {
-          if (task.job !== job) {
-            false
+        synchronized(_lock) {
+          if (task.job === job) {
+            task.cancelCause?.also { throw it }
+            (_task === task).also { if (it) _runningJob = job }
           } else {
-            val cause = task.cancelCause
-            if (cause != null) throw cause
-            (_task === task).also {
-              if (it) _runningJob = job
-            }
+            false
+          }
+        }.let { isCurrent ->
+          if (isCurrent) {
+            currentCoroutineContext().ensureActive()
+            Result.success(block())
+          } else {
+            null
           }
         }
-        if (!isCurrent) return@withLock null
-        currentCoroutineContext().ensureActive()
-        Result.success(block())
       }
     } catch (e: Throwable) {
       currentCoroutineContext().ensureActive()
