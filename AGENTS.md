@@ -152,7 +152,7 @@
 - `cancel` 与 `cancelAndJoin` 共用 `cancelJobs`：锁内取出并清空 `_task`、记录 `cancelCause = FSyncer.ManualCancellationException()`，并一次性读出 `_job` 与 `_runningJob`，锁外先取消 `task.job` / `_job` 再兜底取消 `_runningJob`，使之后的 `sync` 不复用已取消任务；`deferred` 统一由执行协程退出时完成，尚未进入 `block` 时无需等待上一次任务结束但仍需调度该协程退出，已进入 `block` 时在当前任务结束后交付 `ManualCancellationException`
 - `cancel` 不做嵌套检查；`cancelAndJoin` 在入口先执行 `_mutex.checkNested()`（不做前置 `ensureActive()`，调用方已取消时仍必须发起取消，只是不保证等待完成，空闲时直接返回），调用 `cancelJobs` 发起取消后在锁外通过 `invokeOnCompletion` 逐个等待 `_job` 与 `_runningJob` 完成（不调用 `LAZY` 协程的 `Job.join()` 以免抢先触发 `onStart()`），等 `_runningJob` 时不再引用 `_job`（不能放进集合或包在 `also`/`apply` 内等待）；之后发起或重启的同步不受影响且不在等待范围内，同步任务的异常或取消原因不会从 `cancelAndJoin` 抛出
 - `doSync` 用 `_mutex.withLock` 串行保护 `block`（含 `NonCancellable` 清理和子协程等待），锁内执行 `block` 前先校验 `task.job === job` 拦截被 `restart = true` 顶替的旧协程，再检查 `task.cancelCause`（避免锁外 `job.cancel` 尚未执行时提前返回导致等待方挂起），最后校验 `_task === task`（通过时在同一次加锁中登记 `_runningJob = job`）和 `ensureActive()` 拦截被顶替的孤儿任务
-- `completeTask` 在锁内先清空等于当前 `job` 的 `_job` 与 `_runningJob`，再校验 `task.job === job`（被 `restart = true` 顶替的旧协程既不清空 `_task` 也不完成 `deferred`），若 `_task === task` 则清空 `_task`，同时优先采用已记录的 `task.cancelCause`（避免 `cancel()` 先登记取消后仍交付旧结果），并在锁外完成该任务自身的 `deferred`，确保被 `cancel()` 解绑的任务仍能唤醒其等待方
+- `completeTask` 在锁内先清空等于当前 `job` 的 `_job` 与 `_runningJob`，再校验 `task.job === job`（被 `restart = true` 顶替的旧协程既不清空 `_task` 也不完成 `deferred`）并清空 `task.job`（避免 `restart = true` 共用 `SyncTask` 时仍在清理的旧协程继续持有已结束的新协程），若 `_task === task` 则清空 `_task`，同时优先采用已记录的 `task.cancelCause`（避免 `cancel()` 先登记取消后仍交付旧结果），并在锁外完成该任务自身的 `deferred`，确保被 `cancel()` 解绑的任务仍能唤醒其等待方
 - 普通异常和 `Error` 包装为 `Result.failure`，`block` 抛出的 `CancellationException` 在调用方未取消时原样重抛，调用方自身已取消时优先抛出调用方的取消原因
 
 ## 测试约定

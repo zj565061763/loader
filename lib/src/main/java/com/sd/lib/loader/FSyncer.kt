@@ -151,14 +151,14 @@ private class SyncerImpl<T>(
         task = currentTask
       } else {
         // 准备发起同步
-        task = SyncTask<T>().also { newTask ->
-          val job = createJob(newTask)
+        val newTask = SyncTask<T>()
+        newJob = createJob(newTask).also { job ->
           newTask.job = job
           _job = job
           _task = newTask
         }
         prevJob = currentTask?.job
-        newJob = task.job
+        task = newTask
       }
     }
 
@@ -218,7 +218,7 @@ private class SyncerImpl<T>(
     }
   }
 
-  /** 清理已结束协程的登记；仍是[task]的当前协程时一并清理[_task]并完成[SyncTask.deferred] */
+  /** 清理已结束协程的登记；仍是[task]的当前协程时一并清空[SyncTask.job]与[_task]并完成[SyncTask.deferred] */
   private fun completeTask(
     task: SyncTask<T>,
     job: Job,
@@ -228,6 +228,7 @@ private class SyncerImpl<T>(
       if (_job === job) _job = null
       if (_runningJob === job) _runningJob = null
       if (task.job !== job) return
+      task.job = null
       if (_task === task) _task = null
       task.cancelCause?.let { Result.failure(it) } ?: result
     }.also { finalResult ->
@@ -237,7 +238,7 @@ private class SyncerImpl<T>(
 
   private class SyncTask<T> {
     val deferred = CompletableDeferred<Result<T>>()
-    lateinit var job: Job
+    var job: Job? = null
     var waiters: Int = 1
     var cancelCause: CancellationException? = null
   }

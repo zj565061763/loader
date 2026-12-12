@@ -5,6 +5,7 @@ import com.sd.lib.loader.FMutex
 import com.sd.lib.loader.FSyncer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -4754,6 +4755,18 @@ class SyncerTest {
     }
   }
 
+  @Test(timeout = 10_000)
+  fun `test cancelAndJoin after restart releases ended queued job reference while waiting for running job cleanup`() {
+    verifyRestartedQueuedJobReleasedDuringCleanup(dispatcher = Dispatchers.Default, useCancelAndJoin = true)
+    verifyRestartedQueuedJobReleasedDuringCleanup(dispatcher = Dispatchers.Unconfined, useCancelAndJoin = true)
+  }
+
+  @Test(timeout = 10_000)
+  fun `test cancel after restart releases ended queued job reference while running job cleanup continues`() {
+    verifyRestartedQueuedJobReleasedDuringCleanup(dispatcher = Dispatchers.Default, useCancelAndJoin = false)
+    verifyRestartedQueuedJobReleasedDuringCleanup(dispatcher = Dispatchers.Unconfined, useCancelAndJoin = false)
+  }
+
   private fun startAndCancelCallerCapturingObject(
     syncer: FSyncer<String>,
     blockStarted: CompletableDeferred<Unit>,
@@ -4902,6 +4915,130 @@ private fun cancelQueuedSyncViaCancelAndJoinDuringCleanup(
       yield()
     }
     Triple(queuedJobRef, closureRef, canceller)
+  }
+}
+
+private data class RestartCancelRefs(
+  val restartedJobRef: WeakReference<Any>,
+  val firstClosureRef: WeakReference<Any>,
+  val restartClosureRef: WeakReference<Any>,
+  val canceller: Job?,
+)
+
+private fun verifyRestartedQueuedJobReleasedDuringCleanup(
+  dispatcher: CoroutineDispatcher,
+  useCancelAndJoin: Boolean,
+) {
+  val firstStarted = CompletableDeferred<Unit>()
+  val cleanupStarted = CompletableDeferred<Unit>()
+  val releaseCleanup = CompletableDeferred<Unit>()
+  var attempt = 0
+  val syncer = FSyncer(dispatcher) {
+    val id = ++attempt
+    if (id == 1) {
+      firstStarted.complete(Unit)
+      try {
+        awaitCancellation()
+      } finally {
+        withContext(NonCancellable) {
+          cleanupStarted.complete(Unit)
+          releaseCleanup.await()
+        }
+      }
+    } else {
+      "ok-$id"
+    }
+  }
+
+  val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+  try {
+    val queue = ReferenceQueue<Any>()
+    val (restartedJobRef, firstClosureRef, restartClosureRef, canceller) = cancelRestartedQueuedSyncDuringCleanup(
+      syncer = syncer,
+      scope = scope,
+      firstStarted = firstStarted,
+      cleanupStarted = cleanupStarted,
+      useCancelAndJoin = useCancelAndJoin,
+      queue = queue,
+    )
+    awaitReferenceCollected(restartedJobRef, queue)
+    awaitReferenceCollected(firstClosureRef, queue)
+    awaitReferenceCollected(restartClosureRef, queue)
+    canceller?.also { assertFalse(it.isCompleted) }
+    assertFalse(releaseCleanup.isCompleted)
+
+    releaseCleanup.complete(Unit)
+    runBlocking(Dispatchers.Default) {
+      canceller?.join()
+      assertEquals("ok-2", syncer.sync().getOrThrow())
+    }
+  } finally {
+    releaseCleanup.complete(Unit)
+    scope.cancel()
+    Reference.reachabilityFence(syncer)
+  }
+}
+
+private fun cancelRestartedQueuedSyncDuringCleanup(
+  syncer: FSyncer<String>,
+  scope: CoroutineScope,
+  firstStarted: CompletableDeferred<Unit>,
+  cleanupStarted: CompletableDeferred<Unit>,
+  useCancelAndJoin: Boolean,
+  queue: ReferenceQueue<Any>,
+): RestartCancelRefs {
+  return runBlocking(Dispatchers.Default) {
+    val firstCapture = Any()
+    val restartCapture = Any()
+    val firstClosureRef = WeakReference(firstCapture, queue)
+    val restartClosureRef = WeakReference(restartCapture, queue)
+
+    val firstCaller = launch(start = CoroutineStart.UNDISPATCHED) {
+      try {
+        runCatching { syncer.sync() }
+      } finally {
+        Reference.reachabilityFence(firstCapture)
+      }
+    }
+    firstStarted.await()
+    val sharedTask = checkNotNull(syncer.readField("_task"))
+
+    val restartCaller = launch(start = CoroutineStart.UNDISPATCHED) {
+      try {
+        runCatching { syncer.sync(restart = true) }
+      } finally {
+        Reference.reachabilityFence(restartCapture)
+      }
+    }
+    cleanupStarted.await()
+    assertSame(sharedTask, syncer.readField("_task"))
+    assertFalse(firstCaller.isCompleted)
+    assertFalse(restartCaller.isCompleted)
+    assertNotSame(syncer.readField("_runningJob"), syncer.readField("_job"))
+    val restartedJobRef = WeakReference(checkNotNull(syncer.readField("_job")), queue)
+
+    val canceller = if (useCancelAndJoin) {
+      scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+        syncer.cancelAndJoin()
+      }.also {
+        assertFalse(it.isCompleted)
+      }
+    } else {
+      syncer.cancel()
+      null
+    }
+
+    firstCaller.join()
+    restartCaller.join()
+    while (syncer.readField("_job") != null) {
+      yield()
+    }
+    RestartCancelRefs(
+      restartedJobRef = restartedJobRef,
+      firstClosureRef = firstClosureRef,
+      restartClosureRef = restartClosureRef,
+      canceller = canceller,
+    )
   }
 }
 
