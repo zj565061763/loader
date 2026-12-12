@@ -145,11 +145,11 @@ private class SyncerImpl<T>(
         task = currentTask
       } else {
         // 准备发起同步
-        task = SyncTask<T>().also {
-          val job = createJob(it)
-          it.job = job
+        task = SyncTask<T>().also { newTask ->
+          val job = createJob(newTask)
+          newTask.job = job
           _job = job
-          _task = it
+          _task = newTask
         }
         prevJob = currentTask?.job
         newJob = task.job
@@ -217,16 +217,15 @@ private class SyncerImpl<T>(
     job: Job,
     result: Result<T>,
   ) {
-    val finalResult = synchronized(_lock) {
+    synchronized(_lock) {
       if (_job === job) _job = null
       if (_runningJob === job) _runningJob = null
       if (task.job !== job) return
-      if (_task === task) {
-        _task = null
-      }
+      if (_task === task) _task = null
       task.cancelCause?.let { Result.failure(it) } ?: result
+    }.also { finalResult ->
+      task.deferred.complete(finalResult)
     }
-    task.deferred.complete(finalResult)
   }
 
   private class SyncTask<T> {
