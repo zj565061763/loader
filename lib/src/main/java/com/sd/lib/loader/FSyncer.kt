@@ -76,9 +76,8 @@ private class SyncerImpl<T>(
 ) : FSyncer<T> {
 
   private val _mutex = FMutex()
-
-  /** 保护[_task]、[_job]和[_runningJob]，锁内不能挂起或执行外部回调 */
   private val _lock = Any()
+
   private var _task: SyncTask<T>? = null
   private var _job: Job? = null
   private var _runningJob: Job? = null
@@ -86,29 +85,28 @@ private class SyncerImpl<T>(
   override suspend fun sync(restart: Boolean): Result<T> {
     _mutex.checkNested()
     currentCoroutineContext().ensureActive()
-
-    val task = acquireTask(restart)
-    val result = try {
-      task.deferred.await()
-    } finally {
-      synchronized(_lock) {
-        task.waiters--
+    return acquireTask(restart).let { task ->
+      try {
+        task.deferred.await()
+      } finally {
+        synchronized(_lock) { task.waiters-- }
       }
+    }.also { result ->
+      currentCoroutineContext().ensureActive()
+      result.onFailure { if (it is CancellationException) throw it }
     }
-
-    currentCoroutineContext().ensureActive()
-    return result.onFailure { if (it is CancellationException) throw it }
   }
 
   override fun cancel() {
-    val (job, cause) = synchronized(_lock) {
-      val current = _task ?: return
+    synchronized(_lock) {
+      val task = _task ?: return
       _task = null
       val cause = FSyncer.ManualCancellationException()
-      current.cancelCause = cause
-      current.job to cause
+      task.cancelCause = cause
+      task.job to cause
+    }.also { (job, cause) ->
+      job.cancel(cause)
     }
-    job.cancel(cause)
   }
 
   override suspend fun join() {
@@ -129,31 +127,35 @@ private class SyncerImpl<T>(
     val task: SyncTask<T>
     val prevJob: Job?
     val newJob: Job
+
     synchronized(_lock) {
-      val current = _task
-      if (current != null && current.waiters > 0) {
+      val currentTask = _task
+      if (currentTask != null && currentTask.waiters > 0) {
+        // 已经发起同步
         if (!restart) {
-          current.waiters++
-          return current
+          currentTask.waiters++
+          return currentTask
         }
-        prevJob = current.job
-        newJob = createJob(current).also {
-          current.job = it
-          _job = it
+        prevJob = currentTask.job
+        newJob = createJob(currentTask).also { job ->
+          currentTask.job = job
+          _job = job
         }
-        current.waiters++
-        task = current
+        currentTask.waiters++
+        task = currentTask
       } else {
+        // 准备发起同步
         task = SyncTask<T>().also {
           val job = createJob(it)
           it.job = job
           _job = job
           _task = it
         }
-        prevJob = current?.job
+        prevJob = currentTask?.job
         newJob = task.job
       }
     }
+
     prevJob?.cancel()
     try {
       newJob.start()
@@ -230,7 +232,6 @@ private class SyncerImpl<T>(
   private class SyncTask<T> {
     val deferred = CompletableDeferred<Result<T>>()
     lateinit var job: Job
-
     var waiters: Int = 1
     var cancelCause: CancellationException? = null
   }
@@ -242,11 +243,7 @@ private suspend fun Job.awaitCompletion() {
     return
   }
   return suspendCancellableCoroutine { cont ->
-    val handle = invokeOnCompletion {
-      cont.resume(Unit)
-    }
-    cont.invokeOnCancellation {
-      handle.dispose()
-    }
+    val handle = invokeOnCompletion { cont.resume(Unit) }
+    cont.invokeOnCancellation { handle.dispose() }
   }
 }
