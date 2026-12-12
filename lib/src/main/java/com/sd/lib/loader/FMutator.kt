@@ -128,10 +128,11 @@ internal class FMutator(
   }
 
   private fun Job.clearOnCompletion() {
-    invokeOnCompletion {
+    val job = this
+    job.invokeOnCompletion {
       synchronized(_lock) {
-        if (_job === this) _job = null
-        if (_runningJob === this) _runningJob = null
+        if (_job === job) _job = null
+        if (_runningJob === job) _runningJob = null
       }
       syncBusyFlow()
     }
