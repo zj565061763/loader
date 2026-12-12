@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### ⚠️ Breaking Changes
+
+- **`FSyncer` 新增抽象方法 `join()`**：自定义实现和测试替身需实现该方法并重新编译，对按旧版接口编译的实现调用 `join()` 会抛出 `AbstractMethodError`。
+
+### ✨ Improvements
+
+- **新增 `FSyncer.join()`**：等待调用时已发起的同步任务结束（含回调内子协程与取消后的清理逻辑），无正在执行的任务时立即返回，不触发同步，也不传播同步任务的异常或取消原因；不能在同步回调内嵌套调用。
+
+### Migration
+
+```kotlin
+// 自定义 FSyncer 实现或测试替身需补充实现 join()
+class FakeSyncer<T>(private val value: T) : FSyncer<T> {
+  override suspend fun sync(restart: Boolean): Result<T> {
+    return Result.success(value)
+  }
+
+  override fun cancel() {}
+
+  override suspend fun join() {}
+}
+```
+
 ## 2.1.5
 
 ### ⚠️ Breaking Changes

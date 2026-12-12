@@ -12,6 +12,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 /** 协调多个协程共享同一次同步结果 */
 interface FSyncer<out T> {
@@ -28,9 +30,9 @@ interface FSyncer<out T> {
    * 调用方已取消时直接抛出其取消原因，不触发或重启同步；被取消的调用方退出[sync]前仍计入等待，未等其结束就调用`sync()`可能复用当前任务。
    * 任务被[cancel]取消时抛出[ManualCancellationException]：回调未开始时不执行回调，也不等上次任务结束；回调已开始时等其结束后抛出，即使正常返回也一样。
    *
-   * 回调内不能调用同一实例的[sync]，否则抛出[IllegalStateException]。
+   * 回调内不能调用同一实例的[sync]或[join]，否则抛出[IllegalStateException]。
    * 嵌套检测依赖协程上下文，而回调不继承调用方上下文，通过[runBlocking]、新线程、新的根协程作用域或经由其他[FSyncer]间接调用时检测不到，可能死锁；
-   * 回调内启动的协程若继承了上下文但换成独立`Job`，同步结束后调用[sync]仍会抛出[IllegalStateException]。
+   * 回调内启动的协程若继承了上下文但换成独立`Job`，同步结束后调用[sync]或[join]仍会抛出[IllegalStateException]。
    *
    * @param restart 是否取消当前任务并重新执行
    */
@@ -41,6 +43,13 @@ interface FSyncer<out T> {
    * 在同步回调内调用不会抛出[IllegalStateException]，会取消当前同步任务和排队等待重新执行的任务。
    */
   fun cancel()
+
+  /**
+   * 等待调用时已发起的同步任务结束（尚未开始执行就被替换的任务不在等待范围内），无正在执行的任务时立即返回，不触发同步，也不传播同步任务的异常或取消原因；之后发起或重新执行的同步不在等待范围内。
+   * 调用方已取消或等待期间被取消时直接抛出调用方的取消原因，不影响同步任务。
+   * 不能在同步回调内调用，否则抛出[IllegalStateException]，嵌套检测规则同[sync]。
+   */
+  suspend fun join()
 
   /** 同步任务被[cancel]取消时抛出的取消异常 */
   class ManualCancellationException : CancellationException("Cancelled manually")
@@ -68,9 +77,11 @@ private class SyncerImpl<T>(
 
   private val _mutex = FMutex()
 
-  /** 保护[_task]及其内部状态，锁内不能挂起或执行外部回调 */
+  /** 保护[_task]、[_job]和[_runningJob]，锁内不能挂起或执行外部回调 */
   private val _lock = Any()
   private var _task: SyncTask<T>? = null
+  private var _job: Job? = null
+  private var _runningJob: Job? = null
 
   override suspend fun sync(restart: Boolean): Result<T> {
     _mutex.checkNested()
@@ -100,6 +111,19 @@ private class SyncerImpl<T>(
     job.cancel(cause)
   }
 
+  override suspend fun join() {
+    _mutex.checkNested()
+    currentCoroutineContext().ensureActive()
+
+    val (job, runningJob) = synchronized(_lock) {
+      _job to _runningJob.takeIf { it !== _job }
+    }
+
+    // 逐个等待，等 runningJob 时不能再引用 job，否则它结束后仍被持有
+    job?.awaitCompletion()
+    runningJob?.awaitCompletion()
+  }
+
   /** 已有等待方且不重启时复用当前任务，否则取消旧执行协程并启动新协程 */
   private fun acquireTask(restart: Boolean): SyncTask<T> {
     val task: SyncTask<T>
@@ -113,12 +137,17 @@ private class SyncerImpl<T>(
           return current
         }
         prevJob = current.job
-        newJob = createJob(current).also { current.job = it }
+        newJob = createJob(current).also {
+          current.job = it
+          _job = it
+        }
         current.waiters++
         task = current
       } else {
         task = SyncTask<T>().also {
-          it.job = createJob(it)
+          val job = createJob(it)
+          it.job = job
+          _job = job
           _task = it
         }
         prevJob = current?.job
@@ -130,6 +159,7 @@ private class SyncerImpl<T>(
       newJob.start()
     } catch (e: Throwable) {
       completeTask(task, newJob, Result.failure(e))
+      newJob.cancel()
     }
     return task
   }
@@ -164,7 +194,9 @@ private class SyncerImpl<T>(
           } else {
             val cause = task.cancelCause
             if (cause != null) throw cause
-            _task === task
+            (_task === task).also {
+              if (it) _runningJob = job
+            }
           }
         }
         if (!isCurrent) return@withLock null
@@ -177,13 +209,15 @@ private class SyncerImpl<T>(
     }
   }
 
-  /** 仍是[task]的当前协程时，清理[_task]并完成[SyncTask.deferred] */
+  /** 清理已结束协程的登记；仍是[task]的当前协程时一并清理[_task]并完成[SyncTask.deferred] */
   private fun completeTask(
     task: SyncTask<T>,
     job: Job,
     result: Result<T>,
   ) {
     val finalResult = synchronized(_lock) {
+      if (_job === job) _job = null
+      if (_runningJob === job) _runningJob = null
       if (task.job !== job) return
       if (_task === task) {
         _task = null
@@ -199,5 +233,20 @@ private class SyncerImpl<T>(
 
     var waiters: Int = 1
     var cancelCause: CancellationException? = null
+  }
+}
+
+private suspend fun Job.awaitCompletion() {
+  if (isCompleted) {
+    currentCoroutineContext().ensureActive()
+    return
+  }
+  return suspendCancellableCoroutine { cont ->
+    val handle = invokeOnCompletion {
+      cont.resume(Unit)
+    }
+    cont.invokeOnCancellation {
+      handle.dispose()
+    }
   }
 }
