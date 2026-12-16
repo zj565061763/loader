@@ -42,23 +42,21 @@ internal class FMutator(
   val isBusyFlow: StateFlow<Boolean> = _isBusyFlow.asStateFlow()
 
   /**
-   * 取消上一个任务，等待运行中的任务结束后执行[block]。
+   * 等待运行中的任务结束后执行[block]，[cancelRunning]为 true 时先取消运行中的任务；已有尚未开始执行的排队任务时始终将其取消。
    * 登记后、获准执行前被更新的任务顶替时不执行[block]，以替换原因取消自己。
    */
-  suspend fun <T> mutate(block: suspend () -> T): T {
+  suspend fun <T> mutate(
+    cancelRunning: Boolean,
+    block: suspend () -> T,
+  ): T {
     _mutateMutex.checkNested()
     return coroutineScope {
       val mutateJob = coroutineContext[Job]!!
       mutateJob.clearOnCompletion()
       mutateJob.ensureActive()
 
-      // 成为最新任务，并取消上一个任务
-      val (prevJob, runningJob) = synchronized(_lock) {
-        (_job to _runningJob).also { _job = mutateJob }
-      }
-      prevJob?.cancel(newReplaceCause())
+      val runningJob = registerJob(mutateJob = mutateJob, cancelRunning = cancelRunning)
       syncBusyFlow()
-      // 等待期间不能再引用 prevJob，否则它结束后仍被持有
       runningJob?.join()
 
       // 仍是最新任务才登记为运行任务，否则已被更新的任务顶替
@@ -116,6 +114,28 @@ internal class FMutator(
     return synchronized(_lock) {
       _job?.isCompleted == false || _runningJob?.isCompleted == false
     }
+  }
+
+  /** 登记[mutateJob]为最新任务并按[cancelRunning]取消旧任务，返回需等待结束的运行任务 */
+  private fun registerJob(
+    mutateJob: Job,
+    cancelRunning: Boolean,
+  ): Job? {
+    val prevJob: Job?
+    val runningJob: Job?
+    synchronized(_lock) {
+      prevJob = _job
+      runningJob = _runningJob
+      _job = mutateJob
+    }
+    if (cancelRunning) {
+      // 先取消排队任务再取消运行任务，避免 Unconfined 运行任务内联结束时排队任务尚未取消
+      prevJob?.cancel(newReplaceCause())
+      runningJob?.takeIf { it !== prevJob && !it.isCancelled }?.cancel(newReplaceCause())
+    } else if (prevJob !== runningJob) {
+      prevJob?.cancel(newReplaceCause())
+    }
+    return runningJob
   }
 
   private fun cancelJobs(): Pair<Job?, Job?> {

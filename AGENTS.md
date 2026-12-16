@@ -53,11 +53,11 @@
 
 ### `FLoader`
 
-- `load` 立即取消上一个任务（含正在等待旧任务清理的排队任务），只等待运行中的加载结束后串行执行新加载；排队中被替换的旧 `load` 不执行 `onLoad`，新 `load` 也不等待其退出
+- `load` 等待运行中的加载结束后串行执行新加载：`cancelRunning` 为 `true`（默认，单参数 `load(onLoad)` 默认委托它）时立即取消正在运行的加载，已有尚未开始执行的排队加载时无论 `cancelRunning` 取何值都立即将其取消；排队中被替换的旧 `load` 不执行 `onLoad`，新 `load` 也不等待其退出
 - 被 `cancel` 或 `cancelAndJoin` 取消抛出 `FLoader.ManualCancellationException`，被新 `load` 替换（含 `tryLoad` 发起的加载）抛出 `FLoader.ReplacedCancellationException`，被调用方取消抛出调用方的取消原因
 - 上述三个公开异常均为 `CancellationException` 子类（改变异常类型属于破坏性 API 变更），必须直接作为取消原因传给 `Job.cancel`，使 `onLoad` 内及嵌套的内层 Loader 收到同一类型；不能改为在 `load` / `tryLoad` 出口转换
 - 加载被多次取消时只保留最先的取消原因：先被替换再被 `cancel` / `cancelAndJoin` 取消仍抛 `ReplacedCancellationException`，先被替换或手动取消再被调用方取消仍抛前者，`onLoad` 捕获取消后抛出其他取消异常也不改变取消原因
-- 调用 `load` 或 `tryLoad` 时，已取消的调用方直接抛出自身取消原因，不能取消运行中的加载、不能妨碍后续 `load` 替换运行中的加载、也不能让空闲 Loader 变忙
+- 调用 `load` 或 `tryLoad` 时，已取消的调用方直接抛出自身取消原因，不能取消运行中或排队中的加载、不能妨碍后续 `load` 替换运行中的加载、也不能让空闲 Loader 变忙
 - 调用方取消后旧任务仍在清理时，旧调用方收到自己的取消原因，新的 `load` 必须等待清理结束，`tryLoad` 判忙
 - `tryLoad` 在已有任务尚未完成（含取消后仍在清理）时立即抛出 `FLoader.BusyCancellationException`，不取消也不等待正在执行的任务
 - `cancel` 与 `cancelAndJoin` 均只取消调用时已进入 `load` / `tryLoad` 的任务（含等待旧任务清理的排队任务，已被新 `load` 顶替的排队任务除外），之后发起的加载不受影响
@@ -74,10 +74,10 @@
 
 ### `FMutator`
 
-- 取消、替换和忙状态的异常工厂必须显式传入，不提供默认值
+- 取消、替换和忙状态的异常工厂以及 `mutate` 的 `cancelRunning` 参数必须显式传入，不提供默认值
 - `_job`（最近进入的任务，可能还在等待）和 `_runningJob`（获准执行 block 的任务，任何时刻最多一个）只在 `_lock` 内读写；任务结束时在锁内清空等于自己的字段
 - `mutate`、`mutateOrThrow` 和 `cancelAndJoin` 必须在进入任务簿记或锁等待前执行嵌套检查：`mutate` 若先登记再做嵌套检查，被拦截的嵌套调用会顶掉外层 `_job`，导致后续 `load` 取消不到外层而一直等待
-- `mutate` 在登记 `_job` 前必须先 `ensureActive`（否则已取消的调用方登记后退出会让运行中的任务不再是 `_job` 且无人取消），在锁内把自己设为 `_job` 后紧跟在锁外同步调用 `prevJob?.cancel`（依赖无挂起点的链式取消传递到 `_runningJob`），随后只 `join` 进入时读到的 `_runningJob`（不等待排队任务退出，且等待期间不再持有 `prevJob`）
+- `mutate` 在登记 `_job` 前必须先 `ensureActive`（否则已取消的调用方登记后退出会让运行中的任务不再是 `_job` 且无人取消），在锁内读出 `prevJob` 与 `runningJob` 并把自己设为 `_job` 后，紧跟在锁外按 `cancelRunning` 取消旧任务（`cancelRunning` 为 `true` 时先取消 `prevJob` 再兜底取消尚未取消的 `runningJob`，顺序同 `cancelJobs`；为 `false` 时仅在 `prevJob !== runningJob` 时取消尚未开始执行的排队任务），随后只 `join` 进入时读到的 `runningJob`（不等待排队任务退出，且通过非挂起函数完成登记与取消，等待期间不持有 `prevJob`）
 - `mutate` 等完 `_runningJob` 后（无论进入时有无运行任务）必须在同一次加锁中校验 `_job === mutateJob` 并设为 `_runningJob`；已被顶替时不能登记为 `_runningJob`（否则退出时会误清更新任务的登记），必须以 `newReplaceCause()` 取消自己后直接退出，不进入 `doMutate`（`Mutex.lock` 快速路径不检查取消，进入可能在跨线程并发时先抢到 `_mutateMutex` 让新任务多挂起一次，也会在 `FMutex.withLock` 内再次触发嵌套 key 上下文探针）
 - `isBusy` 在锁内同时检查 `_job` 或 `_runningJob` 是否未完成（`isCompleted == false`）：排队任务被取消后可能先于 `_runningJob` 结束，两个字段都必须看；判忙看是否完成而不看是否活动（被取消但尚未退出的排队任务仍算忙，被顶替而不再是 `_job` 的排队任务除外），也不看字段是否为 `null`（任务完成到清空登记之间不算忙）
 - 判忙条件只写在 `isBusy` 里，`mutateOrThrow` 先检查 `ensureActive`，再在同一次加锁中调用 `isBusy` 判忙并把不忙的自己同时设为 `_job` 与 `_runningJob`；判忙时抛出异常且不改动两个字段

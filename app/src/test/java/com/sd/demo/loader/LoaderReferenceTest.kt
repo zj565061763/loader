@@ -92,6 +92,78 @@ class LoaderReferenceTest(private val useTryLoad: Boolean) {
   }
 
   @Test(timeout = 10_000)
+  fun `test completed load releases callback capture while next cancelRunning false load running`() {
+    val loader = FLoader()
+    val scopeJob = SupervisorJob()
+    val scope = CoroutineScope(scopeJob + Dispatchers.Unconfined)
+    val releaseFirst = CompletableDeferred<Unit>()
+    val releaseNext = CompletableDeferred<Unit>()
+
+    try {
+      assertReleased(loader) {
+        val capture = Any()
+        val first = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+          loadForTest {
+            capture.hashCode()
+            releaseFirst.await()
+          }.getOrThrow()
+        }
+
+        val next = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+          load(cancelRunning = false) { releaseNext.await() }.getOrThrow()
+        }
+
+        assertEquals(false, first.isCompleted)
+        releaseFirst.complete(Unit)
+        first.join()
+        assertEquals(false, next.isCompleted)
+        assertEquals(true, isBusyFlow.value)
+        capture
+      }
+      assertEquals(true, loader.isBusyFlow.value)
+    } finally {
+      releaseFirst.complete(Unit)
+      releaseNext.complete(Unit)
+      runTest { scopeJob.cancelAndJoin() }
+    }
+  }
+
+  @Test(timeout = 10_000)
+  fun `test replaced cancelRunning false queued load releases callback capture while first load running`() {
+    val loader = FLoader()
+    val scopeJob = SupervisorJob()
+    val scope = CoroutineScope(scopeJob + Dispatchers.Unconfined)
+    val releaseFirst = CompletableDeferred<Unit>()
+
+    try {
+      assertReleased(loader) {
+        val first = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+          loadForTest { releaseFirst.await() }.getOrThrow()
+        }
+
+        val capture = Any()
+        val queued = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+          runCatching { load(cancelRunning = false) { capture.hashCode() } }
+        }
+
+        val latest = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+          runCatching { load(cancelRunning = false) { } }
+        }
+
+        queued.join()
+        assertEquals(false, first.isCompleted)
+        assertEquals(false, latest.isCompleted)
+        assertEquals(true, isBusyFlow.value)
+        capture
+      }
+      assertEquals(true, loader.isBusyFlow.value)
+    } finally {
+      releaseFirst.complete(Unit)
+      runTest { scopeJob.cancelAndJoin() }
+    }
+  }
+
+  @Test(timeout = 10_000)
   fun `test failed load releases exception payload`() {
     assertReleased(FLoader()) {
       val cause = loadForTest<Any> { throw PayloadException(Any()) }.exceptionOrNull() as PayloadException

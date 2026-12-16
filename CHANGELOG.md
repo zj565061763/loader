@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+### ⚠️ Breaking Changes
+
+- **`FLoader` 新增抽象重载 `load(cancelRunning, onLoad)`**：单参数 `load(onLoad)` 已提供默认实现委托给 `load(cancelRunning = true, onLoad = onLoad)`，现有调用方源码与二进制均兼容；自定义 `FLoader` 实现和测试替身需改为实现带 `cancelRunning` 参数的 `load` 并重新编译，对按旧版接口编译的自定义实现调用带 `cancelRunning` 参数的 `load` 会抛出 `AbstractMethodError`。
+
+### ✨ Improvements
+
+- **`FLoader.load` 支持 `cancelRunning` 参数**：传入 `cancelRunning = false` 时不取消正在运行的加载（含 `tryLoad` 发起的加载），等待它结束后再执行，期间保持繁忙状态并受 `cancel()` / `cancelAndJoin()` 管理；若等待期间已有尚未开始执行的排队加载，仍会将其替换取消并抛出 `FLoader.ReplacedCancellationException`。
+
+### Migration
+
+```kotlin
+// 自定义 FLoader 实现或测试替身需改为实现带 cancelRunning 参数的 load
+class FakeLoader : FLoader {
+  override val isBusyFlow: StateFlow<Boolean> = MutableStateFlow(false)
+
+  override fun isBusy(): Boolean {
+    return false
+  }
+
+  override suspend fun <T> load(
+    cancelRunning: Boolean,
+    onLoad: suspend () -> T,
+  ): Result<T> {
+    return safeRunCatching { onLoad() }
+  }
+
+  override suspend fun <T> tryLoad(onLoad: suspend () -> T): Result<T> {
+    return load(onLoad)
+  }
+
+  override fun cancel() {}
+
+  override suspend fun cancelAndJoin() {}
+}
+```
+
 ## 2.2.0
 
 ### ⚠️ Breaking Changes

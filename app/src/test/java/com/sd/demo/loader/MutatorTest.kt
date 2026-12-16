@@ -208,7 +208,7 @@ class MutatorTest {
 
       val first = async {
         runCatching {
-          mutator.mutate {
+          mutator.mutate(cancelRunning = true) {
             try {
               delay(Long.MAX_VALUE)
             } finally {
@@ -223,12 +223,12 @@ class MutatorTest {
 
       try {
         val queued = async {
-          runCatching { mutator.mutate { queuedEntered.set(true) } }.exceptionOrNull()
+          runCatching { mutator.mutate(cancelRunning = true) { queuedEntered.set(true) } }.exceptionOrNull()
         }.also { runCurrent() }
         assertEquals(true, cleanupStarted.isCompleted)
         assertEquals(false, queued.isCompleted)
 
-        val latest = async(replacementDispatcher) { mutator.mutate { 3 } }
+        val latest = async(replacementDispatcher) { mutator.mutate(cancelRunning = true) { 3 } }
         newestRegistered.await()
         releaseCleanup.complete(Unit)
         runCurrent()
@@ -291,12 +291,12 @@ class MutatorTest {
         )
 
         val first = async {
-          runCatching { mutator.mutate { awaitCancellation() } }.exceptionOrNull()
+          runCatching { mutator.mutate(cancelRunning = true) { awaitCancellation() } }.exceptionOrNull()
         }.also { runCurrent() }
 
         // 使用独立调度器，让排队任务在旧任务结束后停在恢复前，此时有已登记的任务但没有运行任务
         val queued = async(queuedDispatcher + queuedScheduler) {
-          runCatching { mutator.mutate { queuedEntered.set(true) } }.exceptionOrNull()
+          runCatching { mutator.mutate(cancelRunning = true) { queuedEntered.set(true) } }.exceptionOrNull()
         }
         try {
           queuedScheduler.runCurrent()
@@ -305,10 +305,10 @@ class MutatorTest {
           assertEquals(false, queued.isCompleted)
 
           val older = async(olderDispatcher) {
-            runCatching { mutator.mutate { olderEntered.set(true) } }.exceptionOrNull()
+            runCatching { mutator.mutate(cancelRunning = true) { olderEntered.set(true) } }.exceptionOrNull()
           }
           olderRegistered.await()
-          val newest = async(newestDispatcher) { mutator.mutate { 3 } }
+          val newest = async(newestDispatcher) { mutator.mutate(cancelRunning = true) { 3 } }
           newestRegistered.await()
 
           // 最新任务尚未发起取消，较旧任务没有可等待的运行任务，仍须自行识别替换并退出
@@ -371,7 +371,7 @@ class MutatorTest {
 
         val first = async {
           runCatching {
-            mutator.mutate {
+            mutator.mutate(cancelRunning = true) {
               try {
                 awaitCancellation()
               } finally {
@@ -387,11 +387,11 @@ class MutatorTest {
         try {
           val queued = async(queuedDispatcher + contextProbe) {
             contextProbe.arm()
-            runCatching { mutator.mutate { queuedEntered.set(true) } }.exceptionOrNull()
+            runCatching { mutator.mutate(cancelRunning = true) { queuedEntered.set(true) } }.exceptionOrNull()
           }
           cleanupStarted.await()
           val latest = async(latestDispatcher) {
-            runCatching { mutator.mutate { latestEntered.set(true) } }.exceptionOrNull()
+            runCatching { mutator.mutate(cancelRunning = true) { latestEntered.set(true) } }.exceptionOrNull()
           }
           latestRegistered.await()
 
@@ -444,7 +444,7 @@ class MutatorTest {
       var cancelCause: Throwable? = null
       val first = async {
         runCatching {
-          mutator.mutate {
+          mutator.mutate(cancelRunning = true) {
             try {
               delay(Long.MAX_VALUE)
             } catch (e: CancellationException) {
@@ -460,7 +460,7 @@ class MutatorTest {
         }.exceptionOrNull()
       }.also { runCurrent() }
       val latest = async(replacementDispatcher) {
-        runCatching { mutator.mutate { replacementEntered.set(true) } }.exceptionOrNull()
+        runCatching { mutator.mutate(cancelRunning = true) { replacementEntered.set(true) } }.exceptionOrNull()
       }
 
       try {
@@ -505,7 +505,7 @@ class MutatorTest {
 
     val first = async {
       runCatching {
-        mutator.mutate {
+        mutator.mutate(cancelRunning = true) {
           try {
             awaitCancellation()
           } finally {
@@ -519,11 +519,11 @@ class MutatorTest {
     }.also { runCurrent() }
 
     val replaced = async {
-      runCatching { mutator.mutate { replacedEntered = true } }.exceptionOrNull()
+      runCatching { mutator.mutate(cancelRunning = true) { replacedEntered = true } }.exceptionOrNull()
     }.also { runCurrent() }
 
     val queued = async {
-      runCatching { mutator.mutate { queuedEntered = true } }.exceptionOrNull()
+      runCatching { mutator.mutate(cancelRunning = true) { queuedEntered = true } }.exceptionOrNull()
     }.also { runCurrent() }
 
     try {
@@ -563,6 +563,128 @@ class MutatorTest {
   }
 
   @Test(timeout = 10_000)
+  fun `test mutate with cancelRunning true cancels queued task before running Unconfined task`() {
+    runTest {
+      Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { queuedDispatcher ->
+        val replaceCauses = AtomicInteger()
+        val queuedThread = CompletableDeferred<Thread>()
+        val firstCancelled = AtomicBoolean()
+        val queuedEntered = AtomicBoolean()
+        val queuedFinished = CountDownLatch(1)
+        val mutator = FMutator(
+          newCancelCause = { FLoader.ManualCancellationException() },
+          newReplaceCause = {
+            if (replaceCauses.incrementAndGet() == 2) {
+              // 第二个替换原因用于运行任务：此时排队任务必须已被取消结束，而运行任务尚未被取消
+              check(!firstCancelled.get())
+              check(queuedFinished.await(5, TimeUnit.SECONDS))
+            }
+            FLoader.ReplacedCancellationException()
+          },
+          newBusyCause = { FLoader.BusyCancellationException() },
+        )
+
+        // 运行中任务在 Unconfined 上且未被排队任务取消，取消它时会在取消方线程内联结束
+        val first = async(Dispatchers.Unconfined) {
+          runCatching {
+            mutator.mutate(cancelRunning = true) {
+              try {
+                awaitCancellation()
+              } catch (e: CancellationException) {
+                firstCancelled.set(true)
+                throw e
+              }
+            }
+          }.exceptionOrNull()
+        }
+
+        val queued = async(queuedDispatcher) {
+          queuedThread.complete(Thread.currentThread())
+          runCatching {
+            mutator.mutate(cancelRunning = false) { queuedEntered.set(true) }
+          }.exceptionOrNull()
+        }
+        queued.invokeOnCompletion { queuedFinished.countDown() }
+
+        try {
+          val thread = queuedThread.await()
+          val lock = checkNotNull(mutator.readField("_lock"))
+          val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+          while (true) {
+            val registered = synchronized(lock) {
+              val job = mutator.readField("_job")
+              job != null && job !== mutator.readField("_runningJob")
+            }
+            if (registered && thread.state == Thread.State.WAITING) break
+            check(System.nanoTime() < deadline)
+            Thread.sleep(1)
+          }
+
+          assertEquals(false, firstCancelled.get())
+          assertEquals(4, mutator.mutate(cancelRunning = true) { 4 })
+          assertEquals(2, replaceCauses.get())
+          assertEquals(false, queuedEntered.get())
+          assertTrue(queued.await() is FLoader.ReplacedCancellationException)
+          assertTrue(first.await() is FLoader.ReplacedCancellationException)
+          assertEquals(5, mutator.mutateOrThrow { 5 })
+        } finally {
+          queuedFinished.countDown()
+          first.cancelAndJoin()
+          queued.cancelAndJoin()
+        }
+      }
+    }
+  }
+
+  @Test(timeout = 10_000)
+  fun `test mutate with cancelRunning false replaces unresumed queued task after previous finished`() {
+    runTest {
+      val mutator = newMutator()
+      val queuedScheduler = TestCoroutineScheduler()
+      val queuedDispatcher = StandardTestDispatcher(queuedScheduler)
+      val releaseFirst = CompletableDeferred<Unit>()
+      val queuedEntered = AtomicBoolean()
+
+      val first = async {
+        mutator.mutateOrThrow {
+          releaseFirst.await()
+          1
+        }
+      }.also { runCurrent() }
+
+      // 使用独立调度器，让排队任务在运行任务自然结束后停在恢复前，此时 _runningJob 已清空而 _job 仍指向它
+      val queued = async(queuedDispatcher + queuedScheduler) {
+        runCatching {
+          mutator.mutate(cancelRunning = false) {
+            queuedEntered.set(true)
+            2
+          }
+        }.exceptionOrNull()
+      }
+
+      try {
+        queuedScheduler.runCurrent()
+        releaseFirst.complete(Unit)
+        runCurrent()
+        assertEquals(1, first.await())
+        assertEquals(null, mutator.readField("_runningJob"))
+        assertEquals(false, queued.isCompleted)
+
+        // 新任务仍须识别并取消尚未恢复的旧排队任务
+        assertEquals(3, mutator.mutate(cancelRunning = false) { 3 })
+        queuedScheduler.runCurrent()
+        assertEquals(false, queuedEntered.get())
+        assertTrue(queued.await() is FLoader.ReplacedCancellationException)
+        assertEquals(false, mutator.isBusy())
+      } finally {
+        releaseFirst.complete(Unit)
+        queuedScheduler.runCurrent()
+        runCurrent()
+      }
+    }
+  }
+
+  @Test(timeout = 10_000)
   fun `test task completion clears registration inside lock`() = runTest {
     Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { taskDispatcher ->
       Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { lockDispatcher ->
@@ -582,7 +704,7 @@ class MutatorTest {
         )
 
         val task = async(taskDispatcher) {
-          mutator.mutate {
+          mutator.mutate(cancelRunning = true) {
             taskThread.complete(Thread.currentThread())
             finishTask.await()
             1
@@ -634,7 +756,7 @@ class MutatorTest {
 
     val task = async {
       runCatching {
-        mutator.mutate {
+        mutator.mutate(cancelRunning = true) {
           busyInBlock = mutator.isBusy()
           try {
             awaitCancellation()
@@ -672,11 +794,11 @@ class MutatorTest {
     val queuedScheduler = TestCoroutineScheduler()
     val queuedDispatcher = StandardTestDispatcher(queuedScheduler)
     val first = async {
-      runCatching { mutator.mutate { awaitCancellation() } }.exceptionOrNull()
+      runCatching { mutator.mutate(cancelRunning = true) { awaitCancellation() } }.exceptionOrNull()
     }.also { runCurrent() }
 
     // 使用独立调度器，让排队任务在旧任务结束后停在恢复前
-    val queued = async(queuedDispatcher + queuedScheduler) { mutator.mutate { 2 } }
+    val queued = async(queuedDispatcher + queuedScheduler) { mutator.mutate(cancelRunning = true) { 2 } }
     try {
       queuedScheduler.runCurrent()
       runCurrent()
@@ -701,7 +823,7 @@ class MutatorTest {
     val releaseCleanup = CompletableDeferred<Unit>()
     val first = async {
       runCatching {
-        mutator.mutate {
+        mutator.mutate(cancelRunning = true) {
           try {
             awaitCancellation()
           } finally {
@@ -712,7 +834,7 @@ class MutatorTest {
     }.also { runCurrent() }
 
     try {
-      val queued = launch { mutator.mutate { } }.also { runCurrent() }
+      val queued = launch { mutator.mutate(cancelRunning = true) { } }.also { runCurrent() }
       queued.cancelAndJoin()
       assertEquals(false, first.isCompleted)
 
@@ -751,7 +873,7 @@ class MutatorTest {
         )
 
         val task = async(taskDispatcher) {
-          mutator.mutate {
+          mutator.mutate(cancelRunning = true) {
             taskThread.complete(Thread.currentThread())
             finishTask.await()
             1
@@ -806,7 +928,7 @@ class MutatorTest {
         )
 
         val first = async {
-          runCatching { mutator.mutate { awaitCancellation() } }.exceptionOrNull()
+          runCatching { mutator.mutate(cancelRunning = true) { awaitCancellation() } }.exceptionOrNull()
         }.also { runCurrent() }
         val query = async(queryDispatcher) {
           queryThread.complete(Thread.currentThread())
@@ -850,7 +972,7 @@ class MutatorTest {
       val task = async(taskDispatcher) {
         taskThread.complete(Thread.currentThread())
         startTask.await()
-        mutator.mutate {
+        mutator.mutate(cancelRunning = true) {
           entered.set(true)
           1
         }
@@ -884,7 +1006,7 @@ class MutatorTest {
       val releaseCleanup = CompletableDeferred<Unit>()
       val first = async {
         runCatching {
-          mutator.mutate {
+          mutator.mutate(cancelRunning = true) {
             try {
               awaitCancellation()
             } finally {
@@ -898,7 +1020,7 @@ class MutatorTest {
       }.also { runCurrent() }
       val queued = async(queuedDispatcher) {
         queuedThread.complete(Thread.currentThread())
-        mutator.mutate {
+        mutator.mutate(cancelRunning = true) {
           queuedEntered.set(true)
           2
         }
@@ -940,7 +1062,7 @@ class MutatorTest {
     try {
       // 登记后、进入 block 前已同步为 true，任务结束后同步为 false
       assertEquals(false, mutator.isBusyFlow.value)
-      assertEquals(true, mutator.mutate { mutator.isBusyFlow.value })
+      assertEquals(true, mutator.mutate(cancelRunning = true) { mutator.isBusyFlow.value })
       assertEquals(false, mutator.isBusyFlow.value)
       assertEquals(true, mutator.mutateOrThrow { mutator.isBusyFlow.value })
       assertEquals(false, mutator.isBusyFlow.value)
@@ -948,7 +1070,7 @@ class MutatorTest {
 
       val first = async {
         runCatching {
-          mutator.mutate {
+          mutator.mutate(cancelRunning = true) {
             try {
               awaitCancellation()
             } finally {
@@ -957,7 +1079,7 @@ class MutatorTest {
           }
         }.exceptionOrNull()
       }.also { runCurrent() }
-      val queued = async { mutator.mutate { 2 } }.also { runCurrent() }
+      val queued = async { mutator.mutate(cancelRunning = true) { 2 } }.also { runCurrent() }
       assertEquals(false, first.isCompleted)
       assertEquals(true, mutator.isBusyFlow.value)
 
@@ -1001,7 +1123,7 @@ class MutatorTest {
         coroutineScope {
           val first = launch {
             runCatching {
-              mutator.mutate {
+              mutator.mutate(cancelRunning = true) {
                 firstEntered.complete(Unit)
                 finishFirst.await()
               }
@@ -1011,7 +1133,7 @@ class MutatorTest {
 
           // 旧任务结束与新任务登记并发
           val second = launch {
-            mutator.mutate {
+            mutator.mutate(cancelRunning = true) {
               secondEntered.complete(Unit)
               releaseSecond.await()
             }
@@ -1042,7 +1164,7 @@ class MutatorTest {
       val releaseCleanup = CompletableDeferred<Unit>()
       val first = async {
         runCatching {
-          mutator.mutate {
+          mutator.mutate(cancelRunning = true) {
             try {
               awaitCancellation()
             } finally {
@@ -1056,7 +1178,7 @@ class MutatorTest {
       }.also { runCurrent() }
       val queued = async(queuedDispatcher) {
         queuedThread.complete(Thread.currentThread())
-        runCatching { mutator.mutate { 2 } }.exceptionOrNull()
+        runCatching { mutator.mutate(cancelRunning = true) { 2 } }.exceptionOrNull()
       }
       try {
         val thread = queuedThread.await()
@@ -1068,7 +1190,7 @@ class MutatorTest {
         val latest = synchronized(checkNotNull(mutator.readField("_isBusyFlow"))) {
           // 最新任务顶替排队任务，排队任务的结束回调读到忙后停在赋值上。
           // 挡住的必须是没人等待的任务的回调：等待它的任务要等回调执行完才恢复，无法在回调被挡住期间结束。
-          val latest = async { mutator.mutate { 3 } }.also { runCurrent() }
+          val latest = async { mutator.mutate(cancelRunning = true) { 3 } }.also { runCurrent() }
           assertEquals(true, awaitBlocked(thread) { queued.isCompleted })
           assertEquals(false, queued.isCompleted)
 
@@ -1107,7 +1229,7 @@ class MutatorTest {
           }
         }
         val task = async(taskDispatcher) {
-          if (useTryLoad) mutator.mutateOrThrow { 1 } else mutator.mutate { 1 }
+          if (useTryLoad) mutator.mutateOrThrow { 1 } else mutator.mutate(cancelRunning = true) { 1 }
         }
 
         try {
@@ -1264,11 +1386,11 @@ private suspend fun TestScope.checkCancelQueuedBeforeRunning(join: Boolean) {
 
     // 运行中任务在 Unconfined 上，取消时会在取消方线程内联结束
     val first = async(Dispatchers.Unconfined) {
-      runCatching { mutator.mutate { awaitCancellation() } }.exceptionOrNull()
+      runCatching { mutator.mutate(cancelRunning = true) { awaitCancellation() } }.exceptionOrNull()
     }
 
     val queued = async(queuedDispatcher) {
-      runCatching { mutator.mutate { queuedEntered.set(true) } }.exceptionOrNull()
+      runCatching { mutator.mutate(cancelRunning = true) { queuedEntered.set(true) } }.exceptionOrNull()
     }
     queued.invokeOnCompletion { queuedFinished.countDown() }
 
@@ -1313,7 +1435,7 @@ private suspend fun TestScope.checkCancelReadsRegistrationInsideLock(join: Boole
       )
 
       val first = async {
-        runCatching { mutator.mutate { awaitCancellation() } }.exceptionOrNull()
+        runCatching { mutator.mutate(cancelRunning = true) { awaitCancellation() } }.exceptionOrNull()
       }.also { runCurrent() }
 
       val cancelJob = launch(cancelDispatcher) {

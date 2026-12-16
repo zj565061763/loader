@@ -4193,6 +4193,457 @@ class LoaderTest {
     assertEquals(false, loader.isBusyFlow.value)
     assertEquals(2, loader.tryLoad { 2 }.getOrThrow())
   }
+
+  @Test
+  fun `test load with cancelRunning false waits for running tryLoad to finish`() {
+    runTest {
+      val loader = FLoader()
+      val container = mutableListOf<String>()
+      val releaseFirst = CompletableDeferred<Unit>()
+
+      loader.isBusyFlow.test {
+        assertEquals(false, awaitItem())
+
+        val first = async {
+          loader.tryLoad {
+            container.add("first-start")
+            releaseFirst.await()
+            container.add("first-end")
+            1
+          }
+        }.also { runCurrent() }
+
+        assertEquals(true, awaitItem())
+
+        val second = async {
+          loader.load(cancelRunning = false) {
+            container.add("second-run")
+            2
+          }
+        }.also { runCurrent() }
+
+        // 运行中的 tryLoad 未被取消，新任务排队等待，期间持续判忙且状态流无多余翻转
+        assertEquals(false, first.isCancelled)
+        assertEquals(false, first.isCompleted)
+        assertEquals(false, second.isCompleted)
+        assertEquals(true, loader.isBusy())
+        assertTrue(runCatching { loader.tryLoad { 3 } }.exceptionOrNull() is FLoader.BusyCancellationException)
+        assertEquals(listOf("first-start"), container)
+        expectNoEvents()
+
+        releaseFirst.complete(Unit)
+        assertEquals(1, first.await().getOrThrow())
+        assertEquals(2, second.await().getOrThrow())
+        assertEquals(listOf("first-start", "first-end", "second-run"), container)
+        assertEquals(false, awaitItem())
+        assertEquals(false, loader.isBusy())
+      }
+    }
+  }
+
+  @Test
+  fun `test load with cancelRunning false waits for running load to finish`() {
+    runTest {
+      val loader = FLoader()
+      val container = mutableListOf<String>()
+      val releaseFirst = CompletableDeferred<Unit>()
+
+      val first = async {
+        loader.load {
+          container.add("first-start")
+          releaseFirst.await()
+          container.add("first-end")
+          1
+        }
+      }.also { runCurrent() }
+
+      val second = async {
+        loader.load(cancelRunning = false) {
+          container.add("second-run")
+          2
+        }
+      }.also { runCurrent() }
+
+      assertEquals(false, first.isCancelled)
+      assertEquals(false, second.isCompleted)
+
+      releaseFirst.complete(Unit)
+      assertEquals(1, first.await().getOrThrow())
+      assertEquals(2, second.await().getOrThrow())
+      assertEquals(listOf("first-start", "first-end", "second-run"), container)
+      assertEquals(false, loader.isBusy())
+    }
+  }
+
+  @Test
+  fun `test load with cancelRunning false runs after running tryLoad fails or cancels`() {
+    runTest {
+      val loader = FLoader()
+      val businessError = BusinessException(10)
+      val releaseFirst = CompletableDeferred<Unit>()
+
+      val firstFail = async {
+        loader.tryLoad<Int> {
+          releaseFirst.await()
+          throw businessError
+        }
+      }.also { runCurrent() }
+
+      val secondAfterFail = async {
+        loader.load(cancelRunning = false) { 2 }
+      }.also { runCurrent() }
+
+      releaseFirst.complete(Unit)
+      assertSame(businessError, firstFail.await().exceptionOrNull())
+      assertEquals(2, secondAfterFail.await().getOrThrow())
+      assertEquals(false, loader.isBusy())
+
+      val cancelCause = CustomCancellationException(20)
+      val releaseCancelTask = CompletableDeferred<Unit>()
+
+      val firstCancel = async {
+        runCatching {
+          loader.tryLoad<Int> {
+            releaseCancelTask.await()
+            throw cancelCause
+          }
+        }.exceptionOrNull()
+      }.also { runCurrent() }
+
+      val secondAfterCancel = async {
+        loader.load(cancelRunning = false) { 3 }
+      }.also { runCurrent() }
+
+      releaseCancelTask.complete(Unit)
+      assertSame(cancelCause, firstCancel.await())
+      assertEquals(3, secondAfterCancel.await().getOrThrow())
+      assertEquals(false, loader.isBusy())
+    }
+  }
+
+  @Test
+  fun `test load with cancelRunning false replaces queued load without cancelling running task`() {
+    runTest {
+      val loader = FLoader()
+      val container = mutableListOf<String>()
+      val releaseFirst = CompletableDeferred<Unit>()
+
+      val first = async {
+        loader.tryLoad {
+          container.add("first-start")
+          releaseFirst.await()
+          container.add("first-end")
+          1
+        }
+      }.also { runCurrent() }
+
+      val queued1 = async {
+        runCatching {
+          loader.load(cancelRunning = false) {
+            container.add("queued1-run")
+            2
+          }
+        }.exceptionOrNull()
+      }.also { runCurrent() }
+
+      val queued2 = async {
+        loader.load(cancelRunning = false) {
+          container.add("queued2-run")
+          3
+        }
+      }.also { runCurrent() }
+
+      // 旧排队任务立即被替换退出，正在运行的 tryLoad 保持运行不受影响
+      assertEquals(true, queued1.isCompleted)
+      assertTrue(queued1.await() is FLoader.ReplacedCancellationException)
+      assertEquals(false, first.isCancelled)
+      assertEquals(false, first.isCompleted)
+      assertEquals(false, queued2.isCompleted)
+      assertEquals(true, loader.isBusy())
+
+      releaseFirst.complete(Unit)
+      assertEquals(1, first.await().getOrThrow())
+      assertEquals(3, queued2.await().getOrThrow())
+      assertEquals(listOf("first-start", "first-end", "queued2-run"), container)
+      assertEquals(false, loader.isBusy())
+    }
+  }
+
+  @Test
+  fun `test load with cancelRunning true cancels both running task and queued cancelRunning false load`() {
+    runTest {
+      val loader = FLoader()
+      val container = mutableListOf<String>()
+      val releaseCleanup = CompletableDeferred<Unit>()
+      var cleanupStarted = false
+
+      val first = async {
+        runCatching {
+          loader.tryLoad {
+            container.add("first-start")
+            try {
+              awaitCancellation()
+            } finally {
+              withContext(NonCancellable) {
+                cleanupStarted = true
+                releaseCleanup.await()
+                container.add("first-cleaned")
+              }
+            }
+          }
+        }.exceptionOrNull()
+      }.also { runCurrent() }
+
+      try {
+        val queued = async {
+          runCatching {
+            loader.load(cancelRunning = false) {
+              container.add("queued-run")
+              2
+            }
+          }.exceptionOrNull()
+        }.also { runCurrent() }
+
+        assertEquals(false, cleanupStarted)
+        assertEquals(false, queued.isCompleted)
+
+        val latest = async {
+          loader.load {
+            container.add("latest-run")
+            3
+          }
+        }.also { runCurrent() }
+
+        assertEquals(true, queued.isCompleted)
+        assertTrue(queued.await() is FLoader.ReplacedCancellationException)
+        assertEquals(true, cleanupStarted)
+        assertEquals(false, first.isCompleted)
+        assertEquals(false, latest.isCompleted)
+
+        releaseCleanup.complete(Unit)
+        assertTrue(first.await() is FLoader.ReplacedCancellationException)
+        assertEquals(3, latest.await().getOrThrow())
+        assertEquals(listOf("first-start", "first-cleaned", "latest-run"), container)
+        assertEquals(false, loader.isBusy())
+      } finally {
+        releaseCleanup.complete(Unit)
+      }
+    }
+  }
+
+  @Test
+  fun `test load with cancelRunning true cancels running task after queued cancelRunning false caller cancelled`() {
+    runTest {
+      val loader = FLoader()
+      val container = mutableListOf<String>()
+      val releaseCleanup = CompletableDeferred<Unit>()
+      val callerCause = CustomCancellationException(30)
+      var cleanupStarted = false
+      var queuedCause: Throwable? = null
+
+      val first = async {
+        runCatching {
+          loader.tryLoad {
+            container.add("first-start")
+            try {
+              awaitCancellation()
+            } finally {
+              withContext(NonCancellable) {
+                cleanupStarted = true
+                releaseCleanup.await()
+                container.add("first-cleaned")
+              }
+            }
+          }
+        }.exceptionOrNull()
+      }.also { runCurrent() }
+
+      try {
+        val queued = launch {
+          try {
+            loader.load(cancelRunning = false) {
+              container.add("queued-run")
+            }
+          } catch (e: CancellationException) {
+            queuedCause = e
+            throw e
+          }
+        }.also { runCurrent() }
+
+        // 排队等待方自行取消退出后，运行任务仍未取消且保持忙碌
+        queued.cancel(callerCause)
+        runCurrent()
+        assertEquals(true, queued.isCompleted)
+        assertSame(callerCause, queuedCause)
+        assertEquals(false, cleanupStarted)
+        assertEquals(true, loader.isBusy())
+        assertEquals(true, loader.isBusyFlow.value)
+        assertTrue(runCatching { loader.tryLoad { 0 } }.exceptionOrNull() is FLoader.BusyCancellationException)
+
+        // 后续普通 load 仍须取消正在运行的任务并等待其清理结束
+        val latest = async {
+          loader.load {
+            container.add("latest-run")
+            3
+          }
+        }.also { runCurrent() }
+
+        assertEquals(true, cleanupStarted)
+        assertEquals(false, latest.isCompleted)
+
+        releaseCleanup.complete(Unit)
+        assertTrue(first.await() is FLoader.ReplacedCancellationException)
+        assertEquals(3, latest.await().getOrThrow())
+        assertEquals(listOf("first-start", "first-cleaned", "latest-run"), container)
+        assertEquals(false, loader.isBusy())
+      } finally {
+        releaseCleanup.complete(Unit)
+      }
+    }
+  }
+
+  @Test
+  fun `test already cancelled caller of load with cancelRunning false does not affect running or queued task`() {
+    runTest {
+      val loader = FLoader()
+      val callerCause = CustomCancellationException(40)
+
+      // 空闲时已取消的调用方直接抛出自身取消原因且不变忙
+      val idleThrown = runCatching {
+        coroutineScope {
+          currentCoroutineContext().cancel(callerCause)
+          loader.load(cancelRunning = false) { 1 }
+        }
+      }.exceptionOrNull()
+      assertSame(callerCause, idleThrown)
+      assertEquals(false, loader.isBusy())
+
+      val releaseFirst = CompletableDeferred<Unit>()
+      val first = async {
+        loader.tryLoad {
+          releaseFirst.await()
+          1
+        }
+      }.also { runCurrent() }
+
+      val queued = async {
+        loader.load(cancelRunning = false) { 2 }
+      }.also { runCurrent() }
+
+      var thrown: Throwable? = null
+      val cancelledCaller = launch {
+        thrown = runCatching {
+          currentCoroutineContext().cancel(callerCause)
+          loader.load(cancelRunning = false) { 3 }
+        }.exceptionOrNull()
+      }.also { runCurrent() }
+
+      cancelledCaller.join()
+      assertSame(callerCause, thrown)
+      assertEquals(false, first.isCancelled)
+      assertEquals(false, queued.isCancelled)
+
+      releaseFirst.complete(Unit)
+      assertEquals(1, first.await().getOrThrow())
+      assertEquals(2, queued.await().getOrThrow())
+      assertEquals(false, loader.isBusy())
+    }
+  }
+
+  @Test
+  fun `test cancel and cancelAndJoin cancel running task and queued cancelRunning false load`() {
+    runTest {
+      for (useJoin in listOf(false, true)) {
+        val loader = FLoader()
+        val releaseCleanup = CompletableDeferred<Unit>()
+        var cleanupStarted = false
+        var queuedEntered = false
+
+        val first = async {
+          runCatching {
+            loader.tryLoad {
+              try {
+                awaitCancellation()
+              } finally {
+                withContext(NonCancellable) {
+                  cleanupStarted = true
+                  releaseCleanup.await()
+                }
+              }
+            }
+          }.exceptionOrNull()
+        }.also { runCurrent() }
+
+        val queued = async {
+          runCatching {
+            loader.load(cancelRunning = false) { queuedEntered = true }
+          }.exceptionOrNull()
+        }.also { runCurrent() }
+
+        try {
+          assertEquals(false, cleanupStarted)
+          if (useJoin) {
+            val cancelJob = launch { loader.cancelAndJoin() }.also { runCurrent() }
+            assertEquals(true, queued.isCompleted)
+            assertTrue(queued.await() is FLoader.ManualCancellationException)
+            assertEquals(false, queuedEntered)
+            assertEquals(true, cleanupStarted)
+            assertEquals(false, cancelJob.isCompleted)
+
+            releaseCleanup.complete(Unit)
+            cancelJob.join()
+            assertTrue(first.await() is FLoader.ManualCancellationException)
+            assertEquals(false, loader.isBusy())
+          } else {
+            loader.cancel()
+            runCurrent()
+            assertEquals(true, queued.isCompleted)
+            assertTrue(queued.await() is FLoader.ManualCancellationException)
+            assertEquals(false, queuedEntered)
+            assertEquals(true, cleanupStarted)
+            assertEquals(false, first.isCompleted)
+            assertEquals(true, loader.isBusy())
+
+            releaseCleanup.complete(Unit)
+            assertTrue(first.await() is FLoader.ManualCancellationException)
+            assertEquals(false, loader.isBusy())
+          }
+        } finally {
+          releaseCleanup.complete(Unit)
+        }
+      }
+    }
+  }
+
+  @Test
+  fun `test nested load with cancelRunning false throws and keeps outer load replaceable`() {
+    runTest {
+      val loader = FLoader()
+      val nestedChecked = CompletableDeferred<Throwable?>()
+
+      val outer = async {
+        runCatching {
+          loader.tryLoad {
+            val nestedError = runCatching {
+              loader.load(cancelRunning = false) { 2 }
+            }.exceptionOrNull()
+            nestedChecked.complete(nestedError)
+            awaitCancellation()
+          }
+        }.exceptionOrNull()
+      }.also { runCurrent() }
+
+      val nestedCause = nestedChecked.await()
+      assertTrue(nestedCause is IllegalStateException)
+      assertEquals("Nested invoke", nestedCause?.message)
+      assertEquals(false, outer.isCompleted)
+
+      // 嵌套调用被拦截后不得破坏外层任务登记，后续 load 仍能取消并替换外层
+      assertEquals(3, loader.load { 3 }.getOrThrow())
+      assertTrue(outer.await() is FLoader.ReplacedCancellationException)
+      assertEquals(false, loader.isBusy())
+    }
+  }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
